@@ -1,0 +1,77 @@
+#+title: A Cut Frame Costs Its Connection, Not the Process
+#+state: draft
+#+FILETAGS: :protocol:core:bug:
+
+* Summary
+=readFrame= allocates a frame's body, arms an =errdefer= to free it, and reads it. When the stream ends before the body's last byte the call returns =error.IncompleteBody=, and the body must be freed exactly once on the way out. The short-read arm freed it by hand and then returned the error, so the =errdefer= — which runs on every error return after it — freed it a second time. Delete the hand-written free and let the =errdefer= own it. The read-error arm just above it also frees by hand, and is right to: it returns =null=, which is not an error return, so no =errdefer= runs there.
+
+* Motivation
+
+** What the second free did
+
+The server reads every frame of every connection through =readFrame= before any dispatch — =Server.handleConnection= loops on =protocol.readFrame(self.allocator, fd) catch break= — so the reader that took this arm was first of all the store. A peer that sent six header bytes naming a body, then part of the body or none of it, then a close, reached it. What the second free did was the allocator's, so it varied by build. Reverie's runs, reported as an ask, against =message.zig= byte-identical in these lines to =main= at =23b7916=:
+
+| Build                    | A short body (100 declared, 10 sent)                                         | A large one (1 MiB declared, 200,000 sent; 16 MiB declared, none sent) |
+|--------------------------+------------------------------------------------------------------------------+------------------------------------------------------------------------|
+| Debug, ReleaseSafe       | =panic: double free=, =SIGABRT=                                              | a segfault the debug handler reports, =SIGABRT=                        |
+| ReleaseFast, glibc       | =free(): double free detected in tcache 2=, =SIGABRT=                        | =SIGSEGV=, nothing printed                                             |
+| ReleaseFast, static musl | not detected: =IncompleteBody= returned, one allocator slot handed out twice | =SIGSEGV=, nothing printed                                             |
+| ReleaseFast, no libc     | not detected: one allocator slot handed out twice                            | =IncompleteBody= returned, nothing seen                                |
+
+=catch break= catches an error. It cannot catch a panic or a signal, so wherever the second free crashed, it took the whole process: the listener, the hook daemon and the timer daemon — the blast radius =protocol-unknown-opcode.org= records for the same kind of frame. The cheapest form needs no valid body at all: six bytes naming 16 MiB, then a close. Nothing about it is specific to a hostile peer; a client killed mid-publish, or a connection dropped mid-frame, sends the same bytes.
+
+The client side met the same arm. Every =Client= request reads its reply through =readFrame=, so a client whose server died mid-reply took it — where =error.IncompleteBody= is the answer the function means to give, and the one =main.zig= already turns into "incomplete response from server". An embedder's long-lived process reading replies through =Client= could be ended, or in ReleaseFast on musl silently corrupted, by one cut reply.
+
+** Why it read as correct
+
+Both arms below the allocation free by hand and look alike. They are not alike: one returns =null= and the other an error, and the =errdefer= runs only on the second. Nothing in either arm says so; it shows only when each return is read against the =errdefer= rule.
+
+* Goals
+- A stream that ends inside a frame's body is =error.IncompleteBody=, and the body is freed exactly once.
+- Every other arm unchanged: a clean end of stream before the header is =null=; a short header is =error.IncompleteHeader=; a read error during the body is =null=, with the body freed once; a body over the bound is =error.MessageTooLarge= before any allocation.
+- A cut frame costs the connection it arrived on and nothing else: the server goes on serving other connections.
+- Regression tests that fail without the fix.
+
+* Non-Goals
+- The frame layout, =MAX_MESSAGE_SIZE=, and what the server does with a whole frame.
+- A read deadline. A peer that sends a header and then nothing, without closing, still holds a connection thread and a body-sized allocation for as long as it likes. Bounding a frame in time is a separate change.
+- Allocating before the body arrives. A header alone still makes the reader allocate up to =MAX_MESSAGE_SIZE= before it learns that no body is coming — =protocol-unknown-opcode.org= names this as the next thing an unauthenticated peer can lean on. After this change that allocation is freed once and the connection ends; it is not avoided.
+
+* Proposal
+Delete the hand-written =allocator.free(body)= in the short-read arm:
+
+#+begin_src zig
+const body = try allocator.alloc(u8, body_len);
+errdefer allocator.free(body);
+
+const body_read = readAll(fd, body) catch {
+    allocator.free(body);
+    return null;
+};
+if (body_read < body_len) return error.IncompleteBody;
+#+end_src
+
+Deleting the =errdefer= instead would also free once, but it would leave the next error return anyone adds below the allocation needing to remember a free of its own. Keeping the =errdefer= is the smaller hazard. A comment at the arm says why the two arms differ, so the asymmetry is not tidied back into a second free, and =readFrame='s doc comment states the contract: an error return leaves nothing allocated.
+
+* Design Details
+
+** Files expected to change
+- =src/protocol/message.zig= — the deletion, the comment and the doc comment; two tests over a =socketpair=.
+- =src/tests/integration.zig= — a server-side test.
+- =air/context/architecture.org= — the wire-protocol section says what a cut frame costs.
+
+** Testing
+- =message.zig=: on a =socketpair=, write a whole frame, then a header naming 100 bytes followed by 10 of them, then close the writer. The whole frame reads back intact, which is the control that the harness works, and the cut frame is =error.IncompleteBody=. =std.testing.allocator= ends the binary on a double free and fails the test on a leak, so the expected error is the test's assertion and the allocator checks the rest.
+- =message.zig=: a header alone naming =MAX_MESSAGE_SIZE= (16 MiB), with nothing sent: =error.IncompleteBody=.
+- =integration=: one connection per cut shape. Each shuts its writing side and waits for the server's hang-up — end of stream, no reply, the read bounded at 5 s so that a server holding the connection fails the test instead of hanging it. Then a new connection publishes and reads the event back.
+- The cut frames are raw bytes, so the tests compile unchanged against a tree without the fix. Negative control: each test compiled alone and run against =main= plus the tests, without the fix.
+
+* History
+- 2026-11-20: Drafted alongside the fix and its tests, which are already in the tree. The owner asked for the fix to be made in Ever directly, on Reverie's ask, so the code did not wait for this document. State left at =draft= for the owner to move.
+
+  Negative control: each new test compiled alone and run against =main= =23b7916= plus the tests, without the fix, under Ever's pinned Zig (=0.17.0-dev.607+456b2ec07=) and under =0.18.0-dev.1005+75d48dfff=, the Zig Reverie builds Ever with. Both gave the same result:
+  - the short body: =panic: double free of [addr: …, len: 100 (0x64) align: 1]=, with the first free at the short-read arm and the second at the =errdefer=, ending in =SIGABRT=;
+  - the header alone: =Segmentation fault at address …= in =Allocator.free=, on the second free, ending in =SIGABRT=. The testing allocator hands an allocation that large straight back to the page allocator on the first free, so the second free faults instead of reporting a double free;
+  - the server test: the server's connection thread panics with the same =double free= on the first cut, and the test binary is gone.
+
+  With the fix, all three pass under both toolchains. =zig build test= is 183/183 in Debug and in ReleaseSafe, three of them new, and =zig build -Doptimize=ReleaseFast= builds. Under =0.18.0-dev.1005=, =message.zig= passes 9/9, =root.zig= 97/97 and =integration.zig= 59/59.

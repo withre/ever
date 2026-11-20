@@ -134,6 +134,8 @@ Header: 26 bytes. Topic name embedded in every record (max 255 bytes). Key is op
 
 =MessageType= is *non-exhaustive* (=_=) and this is load-bearing, not stylistic. =readFrame= converts the opcode byte with =@enumFromInt= straight off the wire; on an exhaustive enum every unassigned byte is illegal behaviour, i.e. a panic on the connection thread, i.e. the whole store process — listener, hook daemon and timer daemon — gone on one six-byte frame from anything that can reach the port. Non-exhaustive makes the decode total, so unassigned opcodes reach the server's =else= arm and are answered instead of being fatal. See =air/v0.1/protocol-unknown-opcode.org=.
 
+A stream that ends inside a frame is =error.IncompleteHeader= or =error.IncompleteBody=, and =readFrame= leaves nothing allocated on any error return: on that path a body's only free is the =errdefer= that follows its allocation. The server answers such an error by ending that one connection (=catch break=); a =Client= request returns it to its caller. See =air/v0.1/protocol-cut-frame.org=.
+
 Fetch supports =block_ms= for blocking long-poll (server delays response until events arrive or timeout).
 
 ** Durability: what fsync costs, measured
