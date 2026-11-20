@@ -615,3 +615,64 @@ test "frame encode buffer too small" {
     const result = encodeFrame(&buf, .publish, "hello");
     try std.testing.expectError(error.BufferTooSmall, result);
 }
+
+// --- A peer that stops mid-frame ---
+//
+// `readFrame` allocates a body before it reads it, so a stream that ends
+// inside the body must leave the caller an error and the allocator nothing.
+// `std.testing.allocator` ends the test binary on a double free and fails the
+// test on a leak, so in the tests below the expected error is the assertion
+// and the allocator checks the rest.
+
+/// A connected pair of stream sockets: bytes written to one end are read
+/// from the other, and closing one end is end-of-stream at the other.
+fn testSocketPair() ![2]std.os.linux.fd_t {
+    var fds: [2]std.os.linux.fd_t = undefined;
+    const rc = std.os.linux.socketpair(std.os.linux.AF.UNIX, std.os.linux.SOCK.STREAM | std.os.linux.SOCK.CLOEXEC, 0, &fds);
+    if (std.os.linux.errno(rc) != .SUCCESS) return error.SocketPairFailed;
+    return fds;
+}
+
+/// Write a frame header naming `body_len` bytes of body, and no body.
+fn writeTestHeader(fd: std.posix.fd_t, body_len: u32) !void {
+    var header: [HEADER_SIZE]u8 = undefined;
+    header[0] = PROTOCOL_VERSION;
+    header[1] = @intFromEnum(MessageType.publish);
+    std.mem.writeInt(u32, header[2..6], body_len, .little);
+    try writeAll(fd, &header);
+}
+
+test "readFrame: a body cut short is IncompleteBody, freed once" {
+    const whole_body: [100]u8 = @splat('w');
+    const fds = try testSocketPair();
+    defer _ = std.os.linux.close(fds[0]);
+    {
+        defer _ = std.os.linux.close(fds[1]);
+        // Control: a whole frame first, so the error below is the cut's and
+        // not the harness's.
+        try writeFrame(fds[1], .publish, &whole_body);
+        // A header naming 100 bytes, 10 of them, and the writer gone.
+        try writeTestHeader(fds[1], 100);
+        try writeAll(fds[1], "0123456789");
+    }
+
+    const whole = (try readFrame(std.testing.allocator, fds[0])) orelse return error.TestUnexpectedResult;
+    defer std.testing.allocator.free(whole.body);
+    try std.testing.expectEqualStrings(&whole_body, whole.body);
+
+    try std.testing.expectError(error.IncompleteBody, readFrame(std.testing.allocator, fds[0]));
+}
+
+test "readFrame: a header alone naming the largest body is IncompleteBody, freed once" {
+    const fds = try testSocketPair();
+    defer _ = std.os.linux.close(fds[0]);
+    {
+        defer _ = std.os.linux.close(fds[1]);
+        // The cheapest cut: six bytes naming the largest body the bound
+        // allows (16 MiB), none of it sent. The body is allocated before the
+        // read finds the stream gone.
+        try writeTestHeader(fds[1], MAX_MESSAGE_SIZE);
+    }
+
+    try std.testing.expectError(error.IncompleteBody, readFrame(std.testing.allocator, fds[0]));
+}

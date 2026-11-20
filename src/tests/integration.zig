@@ -1642,6 +1642,66 @@ test "integration: every opcode byte is answered, not fatal" {
     ts.stop();
 }
 
+// ── A frame cut mid-body (air/v0.1/protocol-cut-frame.org) ──────────────────
+//
+// The server reads every frame of every connection with `readFrame` before
+// any dispatch, so a peer that stops inside a frame must cost its own
+// connection and nothing else. The cut frames go out as raw bytes, and each
+// waits for the server's hang-up, so whatever a cut does to the server has
+// happened before the next connection is made.
+
+/// Connect, send a header naming `body_len` bytes followed by `sent`, and
+/// shut the writing side. The server must hang up without a reply: the read
+/// here sees end-of-stream, and is bounded so that a server holding the
+/// connection open fails the test instead of hanging it.
+fn sendCutFrame(port: u16, body_len: u32, sent: []const u8) !void {
+    const ip4 = try std.Io.net.Ip4Address.parse("127.0.0.1", port);
+    const ip_address: std.Io.net.IpAddress = .{ .ip4 = ip4 };
+    const stream = try ip_address.connect(io, .{ .mode = .stream });
+    defer stream.close(io);
+    const cfd = stream.socket.handle;
+
+    var header: [ever.protocol.HEADER_SIZE]u8 = undefined;
+    header[0] = ever.protocol.PROTOCOL_VERSION;
+    header[1] = @intFromEnum(ever.protocol.MessageType.publish);
+    std.mem.writeInt(u32, header[2..6], body_len, .little);
+    try rawWriteAll(cfd, &header);
+    try rawWriteAll(cfd, sent);
+    if (std.os.linux.errno(std.os.linux.shutdown(cfd, std.os.linux.SHUT.WR)) != .SUCCESS) return error.ShutdownFailed;
+
+    const bound: std.posix.timeval = .{ .sec = 5, .usec = 0 };
+    try std.posix.setsockopt(cfd, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&bound));
+    var buf: [64]u8 = undefined;
+    try testing.expectEqual(@as(usize, 0), try std.posix.read(cfd, &buf));
+}
+
+test "integration: a frame cut mid-body costs its connection, not the store" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var tm = try TopicManager.init(allocator, io, tmp.dir, .{ .sync_on_append = false });
+    defer tm.deinit();
+    try tm.createTopic("cut.survivor");
+
+    var ts = try TestServer.start(&tm);
+    defer ts.stop();
+
+    // A body cut short, then the cheapest cut: a header alone naming the
+    // largest body the bound allows. A connection each.
+    try sendCutFrame(ts.port, 100, "0123456789");
+    try sendCutFrame(ts.port, ever.protocol.MAX_MESSAGE_SIZE, "");
+
+    // The store is still there: a new connection publishes and reads back.
+    var client = try ever.client.Client.connect(allocator, io, "127.0.0.1", ts.port);
+    defer client.deinit();
+    const offset = try client.publish("cut.survivor", null, "{\"after\":\"the cut\"}");
+    var result = try client.fetch("cut.survivor", 0, 10);
+    defer result.deinit();
+    try testing.expectEqual(@as(usize, 1), result.events.len);
+    try testing.expectEqual(offset, result.events[0].offset);
+    try testing.expectEqualStrings("{\"after\":\"the cut\"}", result.events[0].value);
+}
+
 // ── Fetch seeks to its cursor (air/v0.1/subscribe-fetch-seek.org) ───────────
 //
 // `fetch`/`fetchPattern` take a topic-local skip count over *non-marker*
