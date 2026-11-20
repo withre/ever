@@ -387,7 +387,9 @@ pub fn frameRemainder(header: []const u8, body: []const u8, written: usize) stru
 }
 
 /// Read a frame from a posix fd. Returns null on clean EOF.
-/// Caller owns the returned body slice.
+/// Caller owns the returned body slice. A stream that ends inside a frame is
+/// `error.IncompleteHeader` or `error.IncompleteBody`, and an error return
+/// leaves nothing allocated.
 ///
 /// Every byte of the header is attacker-controlled. `version` and `body_len`
 /// are range-checked here; `msg_type` is made total by `MessageType` being
@@ -414,10 +416,11 @@ pub fn readFrame(allocator: Allocator, fd: std.posix.fd_t) !?Frame {
         allocator.free(body);
         return null;
     };
-    if (body_read < body_len) {
-        allocator.free(body);
-        return error.IncompleteBody;
-    }
+    // The stream ended mid-body. The `errdefer` above frees `body` on this
+    // error return, and must be its only free. The arm above frees by hand
+    // because `return null` is not an error return, so no `errdefer` runs
+    // there; the two arms differ on purpose.
+    if (body_read < body_len) return error.IncompleteBody;
 
     return .{
         .version = version,
