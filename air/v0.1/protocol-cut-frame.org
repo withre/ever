@@ -75,3 +75,8 @@ Deleting the =errdefer= instead would also free once, but it would leave the nex
   - the server test: the server's connection thread panics with the same =double free= on the first cut, and the test binary is gone.
 
   With the fix, all three pass under both toolchains. =zig build test= is 183/183 in Debug and in ReleaseSafe, three of them new, and =zig build -Doptimize=ReleaseFast= builds. Under =0.18.0-dev.1005=, =message.zig= passes 9/9, =root.zig= 97/97 and =integration.zig= 59/59.
+
+  Verified against =ever start= itself as well: the executable, which links libc, built from =main= =23b7916= and from the fixed tree in ReleaseSafe and in ReleaseFast. Each run was a fresh store on its own data directory and port with =--no-http=. A connection sent a cut frame and shut its writing side; then a new connection created a topic, published and fetched.
+  - Before the fix, both cut shapes ended the store in both modes, and the new connection was refused. In ReleaseSafe it was the =double free= panic for the short body and a segfault in =Allocator.free= for the header alone. In ReleaseFast it was glibc's =free(): double free detected in tcache 2= for the short body and =double free or corruption (out)= for the header alone, all ending in =SIGABRT=. In the store the header alone ended with glibc's message, not with the silent =SIGSEGV= that Reverie's fixture process got: which of glibc's checks a large chunk trips depends on what the process allocated before it.
+  - With the fix, every store answered the new connection — topic created, the event published at offset 1 and fetched back — and shut down cleanly on =SIGINT=.
+  - A whole frame, the control, was answered by both trees.
