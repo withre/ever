@@ -124,14 +124,25 @@ pub const Config = struct {
     /// inherited by a child that is forked without exec — createFile opens
     /// O_CLOEXEC, so exec'd children (hooks) are safe.
     exclusive: bool = false,
+    /// Mode for every file the store creates — each segment, first and
+    /// rolled, and `ever.lock` — narrowed by the process umask as every
+    /// create is. The default is the one `createFile` uses when given none,
+    /// so a caller that sets nothing gets today's files. Files that already
+    /// exist keep their modes: `recover` opens them and does not re-mode.
+    /// An embedder keeping a private store passes `.fromMode(0o600)`.
+    /// (air/v0.1/store-file-permissions.org)
+    file_permissions: File.Permissions = .default_file,
 };
 
 /// The store's exclusion primitive, in one place so the CLI and an embedder
 /// cannot drift apart: create-or-open `ever.lock` and take a non-blocking
 /// exclusive flock on it. The lock is held until the returned file is
 /// closed. (air/v0.1/embedded-store-marker.org)
-fn acquireLockFile(io: Io, dir: Dir) !File {
-    const lock_file = dir.createFile(io, lock_file_name, .{ .read = true, .truncate = false }) catch
+fn acquireLockFile(io: Io, dir: Dir, permissions: File.Permissions) !File {
+    // The mode matters here as much as for a segment: an account that can
+    // open the lock file read-only can flock it, and so hold every store
+    // out of the directory.
+    const lock_file = dir.createFile(io, lock_file_name, .{ .read = true, .truncate = false, .permissions = permissions }) catch
         return error.LockFileUnavailable;
     errdefer lock_file.close(io);
     const LOCK_EX = 2;
@@ -232,7 +243,7 @@ pub const Log = struct {
         };
         // Exclusion comes first: a refused opener must never have read
         // segment state it cannot trust.
-        if (config.exclusive) log.lock_file = try acquireLockFile(io, dir);
+        if (config.exclusive) log.lock_file = try acquireLockFile(io, dir, config.file_permissions);
         errdefer if (log.lock_file) |lf| lf.close(io);
         try log.recover();
         // Recovery trusts what it reads off disk, so the durability
@@ -567,7 +578,11 @@ pub const Log = struct {
     fn createSegment(self: *Log, base_offset: u64) !void {
         var name_buf: [40]u8 = undefined;
         const name = std.fmt.bufPrint(&name_buf, "{d:0>20}.log", .{base_offset}) catch unreachable;
-        const file = self.dir.createFile(self.io, name, .{ .read = true, .truncate = false }) catch |err| return err;
+        const file = self.dir.createFile(self.io, name, .{
+            .read = true,
+            .truncate = false,
+            .permissions = self.config.file_permissions,
+        }) catch |err| return err;
         const stat = file.stat(self.io) catch |err| { file.close(self.io); return err; };
         try self.segments.append(self.allocator, .{ .base_offset = base_offset, .file = file, .size = stat.size });
     }
@@ -1069,4 +1084,96 @@ test "Log exclusive: the identity check does not false-positive on a healthy ini
 
     var log = try Log.init(std.testing.allocator, io, tmp.dir, .{ .sync_on_append = false, .exclusive = true });
     log.deinit();
+}
+
+// ── File modes (air/v0.1/store-file-permissions.org) ───────────────────────
+
+/// Set the process umask and return the one it replaces. The test runner
+/// runs one test at a time and these start no threads, so nothing else
+/// creates a file while a test has it narrowed.
+fn setUmaskForTest(mask: u32) u32 {
+    return @intCast(std.os.linux.syscall1(.umask, mask));
+}
+
+fn modeForTest(dir: Dir, name: []const u8) !u32 {
+    const st = try dir.statFile(std.testing.io, name, .{});
+    return @intCast(st.permissions.toMode() & 0o777);
+}
+
+/// Every segment in `dir` has `mode`; returns how many there were.
+fn expectSegmentModes(dir: Dir, mode: u32) !usize {
+    var count: usize = 0;
+    var it = dir.iterate();
+    while (try it.next(std.testing.io)) |entry| {
+        if (!std.mem.endsWith(u8, entry.name, ".log")) continue;
+        try std.testing.expectEqual(mode, try modeForTest(dir, entry.name));
+        count += 1;
+    }
+    return count;
+}
+
+test "Log: a caller-given mode reaches every segment, rolled ones too, and ever.lock" {
+    const old_mask = setUmaskForTest(0o002);
+    defer _ = setUmaskForTest(old_mask);
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var log = try Log.init(std.testing.allocator, io, tmp.dir, .{
+        .max_segment_size = 80,
+        .sync_on_append = false,
+        .exclusive = true,
+        .file_permissions = .fromMode(0o600),
+    });
+    defer log.deinit();
+    // Three 28-byte records against an 80-byte bound: the third rolls.
+    for ([_][]const u8{ "a", "b", "c" }) |v| _ = try log.append("t", null, v);
+
+    try std.testing.expect(try expectSegmentModes(tmp.dir, 0o600) >= 2);
+    try std.testing.expectEqual(@as(u32, 0o600), try modeForTest(tmp.dir, lock_file_name));
+}
+
+test "Log: with no mode given, files take 0666 narrowed by the umask, as before" {
+    const old_mask = setUmaskForTest(0o002);
+    defer _ = setUmaskForTest(old_mask);
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var log = try Log.init(std.testing.allocator, io, tmp.dir, .{ .max_segment_size = 80, .sync_on_append = false, .exclusive = true });
+    defer log.deinit();
+    for ([_][]const u8{ "a", "b", "c" }) |v| _ = try log.append("t", null, v);
+
+    try std.testing.expect(try expectSegmentModes(tmp.dir, 0o664) >= 2);
+    try std.testing.expectEqual(@as(u32, 0o664), try modeForTest(tmp.dir, lock_file_name));
+}
+
+test "Log: reopened with another mode, existing files keep theirs and new ones take it" {
+    const old_mask = setUmaskForTest(0o002);
+    defer _ = setUmaskForTest(old_mask);
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    {
+        var log = try Log.init(std.testing.allocator, io, tmp.dir, .{ .max_segment_size = 80, .sync_on_append = false });
+        defer log.deinit();
+        _ = try log.append("t", null, "a");
+    }
+    const first = "00000000000000000000.log";
+    try std.testing.expectEqual(@as(u32, 0o664), try modeForTest(tmp.dir, first));
+
+    var log = try Log.init(std.testing.allocator, io, tmp.dir, .{
+        .max_segment_size = 80,
+        .sync_on_append = false,
+        .file_permissions = .fromMode(0o600),
+    });
+    defer log.deinit();
+    // The first segment holds one record; the third overall rolls.
+    _ = try log.append("t", null, "b");
+    _ = try log.append("t", null, "c");
+    try std.testing.expectEqual(@as(usize, 2), log.segments.items.len);
+
+    try std.testing.expectEqual(@as(u32, 0o664), try modeForTest(tmp.dir, first));
+    try std.testing.expectEqual(@as(u32, 0o600), try modeForTest(tmp.dir, "00000000000000000002.log"));
 }

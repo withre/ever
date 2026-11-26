@@ -72,6 +72,9 @@ pub const Config = struct {
     /// the store's lifetime, so no second opener — CLI or embedder — can
     /// share the directory. See store.zig for the full contract.
     exclusive: bool = false,
+    /// Forwarded to `store.Config.file_permissions`: the mode of every file
+    /// the store creates. (air/v0.1/store-file-permissions.org)
+    file_permissions: Io.File.Permissions = .default_file,
 };
 
 /// Information about a topic for listing purposes.
@@ -184,6 +187,7 @@ pub const TopicManager = struct {
             .max_segment_size = config.max_segment_size,
             .sync_on_append = config.sync_on_append,
             .exclusive = config.exclusive,
+            .file_permissions = config.file_permissions,
         });
 
         var manager = TopicManager{
@@ -1503,4 +1507,27 @@ test "TopicManager listTopics shows deleted flag" {
     }
     try std.testing.expect(found_alive);
     try std.testing.expect(found_dead);
+}
+
+test "TopicManager forwards file_permissions to the files the store creates" {
+    // Set and restore the umask so the assertion is the mode given, not the
+    // umask of whoever runs the suite. (air/v0.1/store-file-permissions.org)
+    const old_mask: u32 = @intCast(std.os.linux.syscall1(.umask, 0o002));
+    defer _ = std.os.linux.syscall1(.umask, old_mask);
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var tm = try TopicManager.init(std.testing.allocator, io, tmp.dir, .{
+        .sync_on_append = false,
+        .exclusive = true,
+        .file_permissions = .fromMode(0o600),
+    });
+    defer tm.deinit();
+    try tm.createTopic("modes"); // the marker creates the first segment
+
+    for ([_][]const u8{ "00000000000000000000.log", store.lock_file_name }) |name| {
+        const st = try tmp.dir.statFile(io, name, .{});
+        try std.testing.expectEqual(@as(u32, 0o600), @as(u32, @intCast(st.permissions.toMode() & 0o777)));
+    }
 }
