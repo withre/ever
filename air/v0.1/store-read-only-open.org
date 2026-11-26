@@ -1,0 +1,40 @@
+#+title: An Open That Cannot Write
+#+state: draft
+#+FILETAGS: :store:embedder:
+
+* Summary
+A process that reads a store another process owns opens it with =Log.init= or =TopicManager.init= and =exclusive= unset, and gets a handle that could write: every segment is opened read-write, and =append= works. Nothing stops a bug, or a store's own recovery, from writing through it — the torn-tail fix did, until =67c587a0= (=store-torn-tail.org=, its Design Divergence). And because the segments are opened read-write, a reader with read permission alone cannot open them: =recover= skips each one it fails to open, silently, and the reader sees an empty store. Add =Config.read_only=: segments opened read-only, no lock taken, and =append= refused with =error.ReadOnly=, so the handle cannot write by construction and needs only read permission.
+
+/Who is asking./ Reverie (reverie-orch, with its defect report against the torn-tail fix): it opens a live session's store without the lock to read it — a fork's read, a listing — and will wrap this in a read-only handle. Checked at =67c587a0=, on top of =main=.
+
+* Goals
+- With =read_only=, =Log.init= opens every segment read-only and takes no lock, and recovers in memory exactly as any opener does.
+- =append= on a read-only =Log= — so =publish=, =createTopic= and =deleteTopic= on a read-only =TopicManager= — returns =error.ReadOnly= and writes nothing.
+- A read-only open of a store whose files the caller cannot write reads every record.
+- =read_only= with =exclusive= is refused (=error.ReadOnlyExclusive=): a reader holding the lock would keep the owner out and gain nothing.
+- =topic.Config= carries it and =TopicManager.init= forwards it.
+
+* Non-Goals
+- Seeing the owner's appends after the open. A read-only handle's index is what recovery found; like any second opener's, it does not follow another process's writes. Re-open to refresh.
+- Changing what a read-write opener does when it cannot open a segment. =recover= still skips it; that is the separate decision =store-torn-tail.org= records.
+- Read-only for the server. A =Server= over a read-only =TopicManager= answers a publish 500, as it answers any failed append.
+
+* Proposal
+=store.Config.read_only: bool = false=. =Log.init= refuses it with =exclusive=; =recover= opens segments with =.mode = .read_only= when it is set; =append= returns =error.ReadOnly= before taking the lock. Since =67c587a0= nothing but =append= writes — the torn tail's new segment included — so the refusal there is the whole of the guarantee, and the read-only descriptors make it the kernel's as well as the store's.
+
+Why a flag and not a separate type: every read path is the same code either way, and a second type would duplicate =TopicManager='s for one refusal.
+
+* Design Details
+
+** Files expected to change
+- =src/store/store.zig= — the field, the check in =Log.init=, the mode in =recover=, the refusal in =append=.
+- =src/store/topic.zig= — the field and the forward.
+
+** Testing
+- A store written, its segment made =0444=: a read-only open reads every record; =append= is =error.ReadOnly=; the directory and the file are as they were.
+- A read-only open over a torn tail creates nothing and changes no size.
+- =read_only= with =exclusive=: =error.ReadOnlyExclusive=.
+- A read-only =TopicManager=: =fetch= and =listTopics= answer; =publish=, =createTopic= and =deleteTopic= are =error.ReadOnly=.
+
+* History
+- 2026-11-26: Drafted from Reverie's ask, made with its defect report against the torn-tail fix (fixed in =67c587a0=).
