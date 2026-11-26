@@ -5,6 +5,7 @@
 //! Timer daemon runs as a thread alongside the hook daemon in `ever store start`.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const topic_mod = @import("topic.zig");
 const TopicManager = topic_mod.TopicManager;
@@ -273,6 +274,12 @@ pub const Timer = struct {
     persistent: bool,
     one_shot: bool, // if true, auto-remove after first fire
     created_at: i64, // epoch millis
+    /// Epoch seconds before which a timer whose last fire failed is not
+    /// tried again, 0 when its last fire succeeded or it has not failed. Set
+    /// by the daemon to the timer's next scheduled time (`deferRetry`);
+    /// kept in memory only, so a restart tries once more and defers again.
+    /// (air/v0.1/timer-fire-failure.org)
+    retry_at: i64 = 0,
 };
 
 // ── Timer Table ─────────────────────────────────────────────────────────────
@@ -325,6 +332,11 @@ pub const TimerTable = struct {
     fn addFull(self: *TimerTable, name: []const u8, schedule: Schedule, schedule_str: []const u8, topic: []const u8, payload: []const u8, persistent: bool, one_shot: bool) !void {
         self.lock();
         defer self.mutex.unlock();
+
+        // A topic no publish could take makes a timer every fire of which
+        // fails. Refused here, where every add arrives, as `pub` refuses it.
+        // (air/v0.1/timer-fire-failure.org)
+        try topic_mod.validateTopicName(topic);
 
         // Check for duplicate name
         for (self.timers.items) |t| {
@@ -417,7 +429,22 @@ pub const TimerTable = struct {
             if (std.mem.eql(u8, timer.name, name)) {
                 timer.last_fired_at = fired_at;
                 timer.fire_count += 1;
+                timer.retry_at = 0;
                 self.saveLocked() catch {};
+                return;
+            }
+        }
+    }
+
+    /// After a failed fire: do not try `name` again before `at_secs`. Not a
+    /// fire, so neither `last_fired_at` nor `fire_count` moves, and not
+    /// persisted. (air/v0.1/timer-fire-failure.org)
+    pub fn deferRetry(self: *TimerTable, name: []const u8, at_secs: i64) void {
+        self.lock();
+        defer self.mutex.unlock();
+        for (self.timers.items) |*timer| {
+            if (std.mem.eql(u8, timer.name, name)) {
+                timer.retry_at = at_secs;
                 return;
             }
         }
@@ -641,6 +668,7 @@ fn deepCopyTimer(allocator: Allocator, timer: Timer) !Timer {
         .persistent = timer.persistent,
         .one_shot = timer.one_shot,
         .created_at = timer.created_at,
+        .retry_at = timer.retry_at,
     };
 }
 
@@ -664,6 +692,8 @@ pub const TimerDaemon = struct {
     topic_manager: *TopicManager,
     shutdown: std.atomic.Value(bool),
     thread: ?std.Thread,
+    /// Test-only: fires that failed, counted by `deferAfterFailure`.
+    test_fire_failures: if (builtin.is_test) u64 else void = if (builtin.is_test) 0 else {},
 
     pub fn init(
         allocator: Allocator,
@@ -712,7 +742,7 @@ pub const TimerDaemon = struct {
             const should_fire = self.shouldFire(timer, now_secs);
             if (should_fire) {
                 self.fireTimer(timer, now_ms) catch |err| {
-                    logTimestampedFmt("Timer '{s}' fire error: {}", .{ timer.name, err });
+                    self.deferAfterFailure(timer, now_secs, "fire", err);
                     continue;
                 };
                 // Auto-remove one-shot timers after firing
@@ -724,8 +754,23 @@ pub const TimerDaemon = struct {
         }
     }
 
+    /// A fire that failed is tried again at the timer's next scheduled time,
+    /// not at the next tick. A timer failing for a reason that lasts — a
+    /// topic no publish can take, a deleted topic — was otherwise retried
+    /// every second, a log line each, for as long as it existed: one such
+    /// timer failed 812,196 times in nine days and grew the store's log to
+    /// 60 MB (Reverie's E12). One line per scheduled attempt now, saying
+    /// when the next is. (air/v0.1/timer-fire-failure.org)
+    fn deferAfterFailure(self: *TimerDaemon, timer: Timer, now_secs: i64, what: []const u8, err: anyerror) void {
+        const retry_at = timer.schedule.nextFire(now_secs);
+        self.timer_table.deferRetry(timer.name, retry_at);
+        if (builtin.is_test) self.test_fire_failures += 1;
+        logTimestampedFmt("Timer '{s}' {s} error: {}; next attempt in {d}s", .{ timer.name, what, err, retry_at - now_secs });
+    }
+
     fn shouldFire(self: *TimerDaemon, timer: Timer, now_secs: i64) bool {
         _ = self;
+        if (timer.retry_at > now_secs) return false;
         const base_secs = if (timer.last_fired_at > 0)
             @divFloor(timer.last_fired_at, 1000)
         else
@@ -753,7 +798,7 @@ pub const TimerDaemon = struct {
                 // Missed fire — catch up with one event
                 logTimestampedFmt("Timer '{s}' catching up missed fire.", .{timer.name});
                 self.fireTimer(timer, now_ms) catch |err| {
-                    logTimestampedFmt("Timer '{s}' catch-up error: {}", .{ timer.name, err });
+                    self.deferAfterFailure(timer, now_secs, "catch-up", err);
                 };
             }
         }
@@ -772,10 +817,8 @@ pub const TimerDaemon = struct {
             };
         }
 
-        _ = self.topic_manager.publish(timer.topic, null, payload) catch |err| {
-            logTimestampedFmt("Timer '{s}' publish failed: {}", .{ timer.name, err });
-            return err;
-        };
+        // A failure is logged once, by the caller that defers the retry.
+        _ = try self.topic_manager.publish(timer.topic, null, payload);
 
         self.timer_table.updateFired(timer.name, now_ms);
     }
@@ -864,6 +907,10 @@ fn getMilliTimestamp() i64 {
 }
 
 fn logTimestampedFmt(comptime fmt: []const u8, args: anytype) void {
+    // A test binary that writes to stderr is reported by `zig build test`
+    // under a "failed command" line even when every test passes; the tests
+    // assert on the daemon's counters, not on its log.
+    if (builtin.is_test) return;
     var ts = std.os.linux.timespec{ .sec = 0, .nsec = 0 };
     _ = std.os.linux.clock_gettime(.REALTIME, &ts);
     const secs: u64 = @intCast(ts.sec);
@@ -1054,4 +1101,81 @@ test "TimerTable snapshot" {
     @memcpy(timers_json_z[tmp_path.len .. tmp_path.len + 12], "/timers.json");
     _ = std.os.linux.unlink(timers_json_z.ptr);
     _ = std.os.linux.rmdir(tmp_z.ptr);
+}
+
+// ── A timer that cannot fire (air/v0.1/timer-fire-failure.org) ─────────────
+
+/// A TimerTable in a fresh directory of its own, removed by `deinit`.
+const TestTimers = struct {
+    path: []u8,
+    table: TimerTable,
+
+    fn open(tag: []const u8) !TestTimers {
+        const allocator = std.testing.allocator;
+        const path = try std.fmt.allocPrint(allocator, "/tmp/.ever-timer-{s}-{d}", .{ tag, std.os.linux.getpid() });
+        errdefer allocator.free(path);
+        const path_z = try std.fmt.allocPrintSentinel(allocator, "{s}", .{path}, 0);
+        defer allocator.free(path_z);
+        _ = std.os.linux.mkdir(path_z.ptr, 0o755);
+        return .{ .path = path, .table = try TimerTable.init(allocator, path) };
+    }
+
+    fn deinit(self: *TestTimers) void {
+        const allocator = std.testing.allocator;
+        self.table.deinit();
+        const json_z = std.fmt.allocPrintSentinel(allocator, "{s}/timers.json", .{self.path}, 0) catch unreachable;
+        defer allocator.free(json_z);
+        _ = std.os.linux.unlink(json_z.ptr);
+        const path_z = std.fmt.allocPrintSentinel(allocator, "{s}", .{self.path}, 0) catch unreachable;
+        defer allocator.free(path_z);
+        _ = std.os.linux.rmdir(path_z.ptr);
+        allocator.free(self.path);
+    }
+};
+
+test "TimerTable refuses a topic no publish could take" {
+    var t = try TestTimers.open("badtopic");
+    defer t.deinit();
+    // The shape that ran for nine days: a script path where the topic goes.
+    try std.testing.expectError(error.InvalidName, t.table.add("watchdog", .{ .interval = 60 }, "every 1m", "/home/u/watchdog.sh", "{}", true));
+    try std.testing.expectError(error.InvalidName, t.table.addOneShot("once", .{ .interval = 60 }, "in 1m", "agent.*", "{}"));
+    try std.testing.expectEqual(@as(usize, 0), t.table.timers.items.len);
+}
+
+test "TimerDaemon: a fire that fails is tried again at the next scheduled time, not the next tick" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var tm = try TopicManager.init(std.testing.allocator, io, tmp.dir, .{ .sync_on_append = false });
+    defer tm.deinit();
+    // A deleted topic: every publish to it fails, for good.
+    try tm.createTopic("gone.topic");
+    try tm.deleteTopic("gone.topic");
+
+    var t = try TestTimers.open("retry");
+    defer t.deinit();
+    try t.table.add("doomed", .{ .interval = 60 }, "every 1m", "gone.topic", "{}", false);
+    // Due now: created two intervals ago, never fired.
+    t.table.timers.items[0].created_at -= 120_000;
+
+    var daemon = TimerDaemon.init(std.testing.allocator, &t.table, &tm);
+    daemon.tick();
+    try std.testing.expectEqual(@as(u64, 1), daemon.test_fire_failures);
+
+    // The ticks that follow, a second apart in the daemon, do not try again:
+    // the next attempt is an interval away.
+    daemon.tick();
+    daemon.tick();
+    try std.testing.expectEqual(@as(u64, 1), daemon.test_fire_failures);
+    const timer = t.table.find("doomed").?;
+    try std.testing.expect(timer.retry_at > @divFloor(getMilliTimestamp(), 1000) + 50);
+    // A failure is not a fire.
+    try std.testing.expectEqual(@as(i64, 0), timer.last_fired_at);
+    try std.testing.expectEqual(@as(u64, 0), timer.fire_count);
+
+    // When that time comes, it is tried again, once.
+    t.table.timers.items[0].retry_at = 0;
+    daemon.tick();
+    daemon.tick();
+    try std.testing.expectEqual(@as(u64, 2), daemon.test_fire_failures);
 }

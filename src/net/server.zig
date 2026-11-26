@@ -640,11 +640,13 @@ pub const Server = struct {
         if (is_one_shot) {
             tt.addOneShot(req.name, schedule, schedule_str, req.topic, req.payload) catch |err| return switch (err) {
                 error.AlreadyExists => sendError(self.allocator, fd, protocol.ErrorCode.conflict, "timer name already exists"),
+                error.InvalidName => sendError(self.allocator, fd, protocol.ErrorCode.bad_request, "invalid topic name"),
                 else => sendError(self.allocator, fd, protocol.ErrorCode.internal, "add timer failed"),
             };
         } else {
             tt.add(req.name, schedule, schedule_str, req.topic, req.payload, req.persistent) catch |err| return switch (err) {
                 error.AlreadyExists => sendError(self.allocator, fd, protocol.ErrorCode.conflict, "timer name already exists"),
+                error.InvalidName => sendError(self.allocator, fd, protocol.ErrorCode.bad_request, "invalid topic name"),
                 else => sendError(self.allocator, fd, protocol.ErrorCode.internal, "add timer failed"),
             };
         }

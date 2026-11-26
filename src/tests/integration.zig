@@ -2959,3 +2959,40 @@ test "integration: a stock server ignores request members and appends topic, key
     defer st.deinit();
     try testing.expectEqual(@as(u64, 1), st.status.total_events);
 }
+
+// ── A timer that cannot fire (air/v0.1/timer-fire-failure.org) ─────────────
+
+test "integration: timer add refuses a topic no publish could take, 400 in Ever's words" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var tm = try TopicManager.init(allocator, io, tmp.dir, .{ .sync_on_append = false });
+    defer tm.deinit();
+
+    const timers_dir = try std.fmt.allocPrint(allocator, "/tmp/.ever-int-timers-{d}", .{std.os.linux.getpid()});
+    defer allocator.free(timers_dir);
+    const timers_dir_z = try std.fmt.allocPrintSentinel(allocator, "{s}", .{timers_dir}, 0);
+    defer allocator.free(timers_dir_z);
+    _ = std.os.linux.mkdir(timers_dir_z.ptr, 0o755);
+    defer {
+        const json_z = std.fmt.allocPrintSentinel(allocator, "{s}/timers.json", .{timers_dir}, 0) catch unreachable;
+        _ = std.os.linux.unlink(json_z.ptr);
+        allocator.free(json_z);
+        _ = std.os.linux.rmdir(timers_dir_z.ptr);
+    }
+    var tt = try ever.timers.TimerTable.init(allocator, timers_dir);
+    defer tt.deinit();
+
+    const server = try TestServer.create(&tm, .{});
+    server.setTimerTable(&tt);
+    var ts = try TestServer.startOwned(server);
+    defer ts.stop();
+
+    var client = try ever.client.Client.connect(allocator, io, "127.0.0.1", ts.port);
+    defer client.deinit();
+    try testing.expectError(error.BadRequest, client.addTimer("watchdog", "interval", "1m", "/home/u/watchdog.sh", "{}", true));
+    try testing.expectEqualStrings("invalid topic name", client.lastError().?.message);
+
+    // A valid one on the same connection is still added.
+    try client.addTimer("heartbeat", "interval", "1m", "health.check", "{}", false);
+    try testing.expect(tt.find("heartbeat") != null);
+}
