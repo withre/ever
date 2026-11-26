@@ -58,3 +58,8 @@ Why not the other shape the ask offers — the write as a call of its own (=writ
 
 * History
 - 2026-11-26: Drafted from Reverie's ask V part (c), relayed by reverie-orch with its E2–E14 list. Every claim above re-read at =main= =b7203ffff4f2=.
+- 2026-11-26: Implemented in two commits. =04ce9058= — =writevAll= returns =error.WouldBlock= on =EAGAIN=; its test blocks a 4 MiB frame on a =socketpair= nobody reads under a 200 ms =SO_SNDTIMEO=, and without the change it does not return (killed by =timeout 15=). =dafaa898= — =send= maps every write failure to =RequestNotSent= and refuses a body over the bound as =RequestTooLarge=; =main.zig='s twenty-two =ConnectionClosed= arms answer both, the bound's with =error: the request exceeds the 16 MB maximum message size; nothing was sent=; the integration test that pinned the fold pins the split.
+
+  Negative control, the tests run against the tree without the change: the gone-peer test and the integration test's second publish get =ConnectionClosed= where they expect =RequestNotSent=; the over-the-bound test writes 16 MiB to a peer that is not reading and is killed by =timeout 15=; the lost-reply test passes on both, as the control. Checked against =ever start= too: =ever pub= of a 16 MiB payload printed =error: connection to the store was lost= from =main= and prints the bound from this tree; a payload 100 bytes under it publishes.
+
+  Verified under the pinned Zig and under =0.18.0-dev.1005=, at which Reverie builds Ever. Not verified: =SO_SNDTIMEO= over TCP, only over a unix =socketpair=; the =EAGAIN= arm is the same syscall's either way. State left at =draft= for the owner to move.

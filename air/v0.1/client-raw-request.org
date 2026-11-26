@@ -73,3 +73,6 @@ Why these ranges: the upper half of the request space and its response mirror (=
 
 * History
 - 2026-11-26: Drafted from Reverie's ask V part (a), relayed by reverie-orch. The reservation is this document's own addition: the ask did not request it, and it is what makes the raw request safe to build on. Every claim re-read at =main= =b7203ffff4f2=.
+- 2026-11-26: Implemented as =6bcfb90a=: =Reply=, =Client.request=, the four reserved-range constants beside =MessageType= and the rows in =architecture.org='s opcode table. A test fails the build of any change that assigns an opcode in either reserved range — run with one added at =0x41=, it fails. Scripted-peer tests cover a reserved byte's reply returned as it came and the stream framing after it, 429 as =ServerError= and 409 as =Conflict= with each code retained, and the write and reply tags; an integration test against a stock =Server= shows both ends of the request range answered 400 /unknown request type/, a =publish= on the same connection after them, and =request(.publish, …)= with a caller-encoded body answered =publish_ok=.
+
+  The test reads the enum's tags through =std.meta.fieldNames=, because =@typeInfo='s layout differs at =0.18.0-dev.1005= (=field_names= for =fields=) and the first form did not compile there. Both toolchains pass the library suite. State left at =draft= for the owner to move.

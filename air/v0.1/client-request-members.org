@@ -55,3 +55,8 @@ Why not a variant of every method taking members: fifteen methods doubled for a 
 
 * History
 - 2026-11-26: Drafted from Reverie's ask V part (b), relayed by reverie-orch, as widened on 2026-11-26 to caller-given members. Every claim re-read at =main= =b7203ffff4f2=.
+- 2026-11-26: Implemented as =c09ebd5d=: =setRequestMembers=, =clearRequestMembers=, =publishWith=, and one encode path the fifteen stock methods now send through. With no members set every body is byte for byte what it was; the five methods that sent the literal ={}= send an empty named struct, since the literal =.{}= is a tuple and =std.json= writes it =[]=.
+
+  Mutations checked: without the runtime conflict check the conflict test gets =ConnectionClosed= where it expects =MemberConflict= (the scripted client's reads are bounded at 5 s so that it fails rather than hangs); without the append the members test fails on its first body. A =publishWith= member named =value=, and =setRequestMembers(.{})=, are compile errors with their messages under both toolchains. An integration test against a stock =Server= appends a =publishWith= event carrying =ext_enqueue= and =hints= under a client =cred= and fetches back its topic, key and value alone.
+
+  Field names come through =std.meta.fieldNames= for the same =0.18.0-dev.1005= reason as the reserved-range test; there the library suite passes, 111 and 61. Not verified: a decoder other than =std.json='s meeting a member — the conflict check is the client's, and what a server does with a duplicate is its own. State left at =draft= for the owner to move.
