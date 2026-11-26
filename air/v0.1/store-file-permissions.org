@@ -1,0 +1,60 @@
+#+title: The Store Creates Its Files With the Mode Its Caller Gives
+#+state: draft
+#+FILETAGS: :store:embedder:
+
+* Summary
+The store creates two kinds of file — a segment per =max_segment_size= of log, and =ever.lock= when =Config.exclusive= is set — and gives =createFile= no mode for either, so each takes =0666= narrowed by whatever =umask= the opening process happens to have: =0664=, writable by the file's group, under the =002= common on user-private-group hosts. Add =file_permissions= to =store.Config= and =topic.Config= (which forwards it), defaulting to std's own default so a caller that sets nothing creates exactly what it creates today, and pass it to both creates.
+
+/Who is asking./ Reverie, as its ask W (=reverie-reviews/ever-ask-W.org=): it keeps each session's store in a directory it creates =0700= and would pass =0600=, and its threat model carries the group-writable segment as an accepted residual until this lands. Its E14 (=~/.local/state/ace-reverie/EVER-ISSUES.md=) is the lock file's half: an =ever.lock= another account can open, it can =flock= from a read-only descriptor, and so hold the store's exclusion. Checked against =main= =071f498f649b=.
+
+* Motivation
+
+** What is there now
+- =Log.createSegment= calls =self.dir.createFile(self.io, name, .{ .read = true, .truncate = false })=; =acquireLockFile= calls =dir.createFile(io, lock_file_name, .{ .read = true, .truncate = false })=. Neither passes =permissions=, so both take =CreateFileOptions.permissions='s default, =.default_file= — =0o666= on POSIX — and the kernel applies the =umask=.
+- =Log.init= takes a =Dir= its caller opened and creates no directory; =TopicManager.init= forwards =max_segment_size=, =sync_on_append= and =exclusive= to it.
+- =std.Io.Dir.createFile= already lets every caller choose a mode. The store is the one caller between an embedder and the files the embedder's directory ends up holding, and it chooses none.
+
+** Why the caller, and why not the =umask=
+A mode the store picked itself would be wrong for someone: =ever start= on a shared host may want its log group-readable, an embedder keeping a private store wants it =0600=. The =umask= is the process's, not the store's: narrowing it around the store's calls changes it for every thread of the process while it is narrowed, and an =fchmod= after each create races the store's first write into the file and makes the caller depend on the store's file names. So the caller says, through the config it already passes.
+
+* Goals
+- Every file the store creates — every segment, first and rolled, and =ever.lock= — is created with the caller's =file_permissions=, narrowed by the =umask= as every create is.
+- A caller that sets none gets today's files byte for byte: the default is =.default_file=, the value =createFile= used.
+- =topic.Config= carries the field and =TopicManager.init= forwards it, as it forwards =exclusive=.
+
+* Non-Goals
+- Re-moding a file that exists. =recover= opens the segments it finds and does not touch their modes; a store reopened with another mode leaves the old segments as they were.
+- Directories. The store creates none: =Log.init= is handed an open =Dir=. =ever start='s =--data-dir= is created by =main.zig=, not the store.
+- The server's own files. The hook and timer daemons create =hooks.json=, =timers.json=, their temporary files and the hook log directory with fixed modes (=0644=, =0755=); they belong to =ever start=, which an embedder does not run, and are not changed here.
+- =ever start='s default. It sets nothing and so keeps today's =0666= under the =umask=, =ever.lock= included. Whether the CLI should create =ever.lock= =0600= by default — closing E14 for =ever start= too, at the cost of =ever status --data-dir= from another account no longer being able to probe it — is a separate decision, recorded here and not taken.
+
+* Proposal
+#+begin_src zig
+// store.zig
+pub const Config = struct {
+    ...
+    /// Mode for every file the store creates — segments and ever.lock —
+    /// narrowed by the process umask. Existing files keep theirs.
+    file_permissions: File.Permissions = .default_file,
+};
+#+end_src
+
+=createSegment= passes =self.config.file_permissions=; =acquireLockFile= takes the permissions as a parameter and passes them. =topic.Config= gains the same field and =TopicManager.init= forwards it. A caller writes =.file_permissions = .fromMode(0o600)=.
+
+Why =std.Io.File.Permissions= and not =?std.posix.mode_t= as the ask sketched: it is the type =createFile= takes, its default is the value used today, and it reads the same on a platform where a mode means something else.
+
+* Design Details
+
+** Files expected to change
+- =src/store/store.zig= — the field; =createSegment=; =acquireLockFile= and its call in =Log.init=.
+- =src/store/topic.zig= — the field and the forward.
+
+** Testing
+- Under a =umask= of =002=, a =Log= opened =exclusive= with =.fromMode(0o600)= creates its first segment, a segment rolled at =max_segment_size= and =ever.lock= at =0600=.
+- The same with nothing set: =0664= for all three, as today.
+- A store closed and reopened with a different mode leaves the existing segment's mode as it was, and a segment it then creates takes the new mode.
+- =TopicManager= forwards the field: a store opened through it with =0600= creates =0600= segments.
+- Negative control: the first and last tests against the tree without the change (the field present, unused) find =0664=.
+
+* History
+- 2026-11-26: Drafted from Reverie's ask W, relayed by reverie-orch, with its E14. Every claim re-read at =main= =071f498f649b=.
