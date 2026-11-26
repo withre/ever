@@ -1,0 +1,46 @@
+#+title: A Torn Tail Does Not Swallow the Records Written After It
+#+state: draft
+#+FILETAGS: :store:core:bug:
+
+* Summary
+A segment whose last record was cut short — a crash mid-write, or a write a full disk ended part-way — is recovered correctly once: =buildPositionIndex= stops at the partial record, and the offsets resume where the whole records end. But the segment's size is the file's, partial bytes included, and the next append is written at that size, after them. At the following restart the partial record's header names a length the now-longer file can satisfy, so recovery reads it as whole: it returns a corrupt event at the offset, and the acknowledged record written there is lost behind it, along with the framing of everything after. After recovery, start a new segment when the last one holds bytes past its last whole record, so nothing is ever written behind a partial one.
+
+/Found/ by reading =recover= while sizing a chunk's extents for =fetch-pattern-byte-bound.org=, then reproduced. Checked against =main= =8112d5dd5c41=.
+
+* Motivation
+
+** What happens, reproduced
+Three records appended; the segment cut 8 bytes short, inside the third record's value; the store reopened: =next_offset= is 2, correctly. A record appended — offset 2, read back in the same session as written. The store reopened again: offset 2 reads as the third record's topic and the first bytes of its value, followed by bytes of the record appended after it — =third-rec=, then garbage. The appended record, which the caller was told was durable at offset 2, is gone.
+
+** Why it can happen without a power cut
+=appendLocked= writes a record with one =writePositionalAll= and on failure pops the position and returns the error without advancing =seg.size=, so within the process the next append overwrites the partial bytes. That is right. It is the restart that is wrong: a store that ran out of disk mid-record and was then restarted has a partial record at its tail, and from there the sequence above needs only one more append and one more restart.
+
+** Why a new segment and not a truncation
+Truncating the file to its last whole record would also stop the misframing. But recovery cannot tell a record torn at the tail from a header corrupted in the middle of the file, and stops at either; truncating at the second destroys every whole record after it, which today are only unindexed and could still be read back by hand. A new segment leaves the bytes where they are and writes nothing after them. It costs one segment file per such recovery.
+
+* Goals
+- After recovery, a last segment with bytes past its last whole record is never appended to: the next record goes into a new segment based at =next_offset=.
+- Recovering that pair again gives every whole record its own offset, the appended one included, and no event reads partial bytes.
+- The partial bytes stay in the old segment, untouched.
+- A segment that ends on a whole record recovers exactly as today: no new file.
+
+* Non-Goals
+- Salvaging whole records after a corrupt header in the middle of a segment. Recovery still stops there.
+- Syncing the directory after creating the segment. =architecture.org= records that no create is followed by a directory sync; this one is no different.
+- The silent skips elsewhere in =recover=: a segment that cannot be opened or stat'ed, or whose index cannot be built (out of memory), is skipped with =continue=, and the offsets resume as if it did not exist — so the next segment created can take a name and offsets that are already in use. Recorded here, not changed: whether recovery should fail instead is a separate decision.
+
+* Proposal
+=buildPositionIndex= returns the byte offset just past the last whole record it indexed. =recover= keeps it for the last segment; if it is less than that segment's size, it creates a new segment at =next_offset= before returning.
+
+* Design Details
+
+** Files expected to change
+- =src/store/store.zig= — =buildPositionIndex='s return, the check at the end of =recover=.
+
+** Testing
+- Append three records, cut the segment inside the third, reopen, append, reopen: offsets 0 and 1 are the first two records, offset 2 is the appended one, and the old segment's size is what the cut left. Negative control: on the tree without the change offset 2 reads the torn record's bytes.
+- A segment cut inside the third record's header behaves the same.
+- Reopening a clean store twice creates no segment.
+
+* History
+- 2026-11-26: Drafted with the reproduction above, found while working on =fetch-pattern-byte-bound.org=. Checked at =main= =8112d5dd5c41=.
