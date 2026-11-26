@@ -70,6 +70,23 @@ pub const MessageType = enum(u8) {
     _,
 };
 
+// --- Bytes reserved for embedders ---
+//
+// A server built on this module may define requests of its own, and
+// `Client.request` sends them. These are the bytes Ever promises never to
+// assign, so that an embedder's opcode cannot later become one of Ever's:
+// requests 0x40-0x7F, and replies 0xC0-0xFE, the requests' mirror. A stock
+// server answers a reserved byte 400 "unknown request type" and keeps the
+// connection, as it answers any byte it does not serve.
+//
+// 0xFF stays `error_response` for everyone. A server answering an embedder's
+// request with an error should send it, so a stock client maps the error as
+// it maps Ever's own. (air/v0.1/client-raw-request.org)
+pub const embedder_request_first: u8 = 0x40;
+pub const embedder_request_last: u8 = 0x7F;
+pub const embedder_response_first: u8 = 0xC0;
+pub const embedder_response_last: u8 = 0xFE;
+
 pub const Frame = struct {
     version: u8,
     msg_type: MessageType,
@@ -614,6 +631,18 @@ test "body encode and decode StatusResponse round-trip" {
     try std.testing.expectEqual(@as(u64, 12), parsed.value.hooks[0].cursor);
     try std.testing.expectEqual(@as(u64, 3), parsed.value.timer_count);
     try std.testing.expectEqual(@as(u64, 123456), parsed.value.uptime_ms);
+}
+
+test "no opcode Ever assigns falls in a range reserved for embedders" {
+    // The reservation is a promise to every embedder that took a byte from
+    // it; this is what keeps the promise when the next opcode is added.
+    // By name, through std.meta: `@typeInfo`'s enum layout differs between
+    // the pinned Zig and the 0.18-dev Reverie builds this file with.
+    inline for (comptime std.meta.fieldNames(MessageType)) |name| {
+        const byte: u8 = @intFromEnum(@field(MessageType, name));
+        try std.testing.expect(byte < embedder_request_first or byte > embedder_request_last);
+        try std.testing.expect(byte < embedder_response_first or byte > embedder_response_last);
+    }
 }
 
 test "status message type codepoints" {

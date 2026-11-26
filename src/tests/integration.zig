@@ -2890,3 +2890,39 @@ test "integration: an unparseable error_response is ServerError with code 0" {
     client.deinit(); // hangs up: the peer's final read returns 0
     thread.join();
 }
+
+// ── A request whose opcode the server defines (air/v0.1/client-raw-request.org)
+
+test "integration: a stock server answers a reserved opcode 400 and keeps the connection" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var tm = try TopicManager.init(allocator, io, tmp.dir, .{ .sync_on_append = false });
+    defer tm.deinit();
+    try tm.createTopic("raw.request");
+
+    var ts = try TestServer.start(&tm);
+    defer ts.stop();
+
+    var client = try ever.client.Client.connect(allocator, io, "127.0.0.1", ts.port);
+    defer client.deinit();
+
+    // Every reserved byte is one this server does not serve: refused in
+    // Ever's words, and the connection kept.
+    try testing.expectError(error.BadRequest, client.request(@enumFromInt(ever.protocol.embedder_request_first), "{}"));
+    try testing.expectEqual(@as(u16, 400), client.lastError().?.code);
+    try testing.expectEqualStrings("unknown request type", client.lastError().?.message);
+    try testing.expectError(error.BadRequest, client.request(@enumFromInt(ever.protocol.embedder_request_last), "{}"));
+
+    const first = try client.publish("raw.request", null, "{\"n\":1}");
+
+    // One of Ever's own opcodes, with a body the caller encoded: answered
+    // with its own reply type, which the caller decodes.
+    const body = try ever.protocol.encodeBody(allocator, ever.protocol.PublishRequest{ .topic = "raw.request", .value = "{\"n\":2}" });
+    defer allocator.free(body);
+    const reply = try client.request(.publish, body);
+    defer reply.deinit();
+    try testing.expectEqual(ever.protocol.MessageType.publish_ok, reply.msg_type);
+    const parsed = try ever.protocol.decodeBody(ever.protocol.PublishResponse, allocator, reply.body);
+    defer parsed.deinit();
+    try testing.expectEqual(first + 1, parsed.value.offset);
+}

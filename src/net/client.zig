@@ -162,6 +162,18 @@ pub const ListTimersResult = struct {
     }
 };
 
+/// The frame that answers `Client.request`: its type as the server sent it,
+/// and its body, which the caller owns.
+pub const Reply = struct {
+    msg_type: protocol.MessageType,
+    body: []const u8,
+    allocator: Allocator,
+
+    pub fn deinit(self: Reply) void {
+        self.allocator.free(self.body);
+    }
+};
+
 /// Both fields of a server `error_response`, retained on the `Client` for
 /// the caller who wants the text beside the tag. `message` is owned by the
 /// client's allocator and lives until the next request (or `deinit`).
@@ -274,6 +286,34 @@ pub const Client = struct {
     /// Get the underlying fd for protocol operations.
     fn fd(self: *Client) std.posix.fd_t {
         return self.stream.socket.handle;
+    }
+
+    /// Send one request whose opcode and body the caller gives, and return
+    /// the frame that answers it.
+    ///
+    /// For a server built on `ever.protocol` that defines requests of its
+    /// own — whose bytes it takes from `protocol.embedder_request_first` ..
+    /// `embedder_request_last`, which Ever never assigns — or for one of
+    /// Ever's own opcodes with a body the caller encoded. The body is
+    /// written byte for byte.
+    ///
+    /// Errors as every other method's: an `error_response` is a
+    /// `ServerError` tag with its code and message in `lastError()` (a code
+    /// Ever does not send is `error.ServerError`, its code retained), and a
+    /// failed write, a lost reply and a body over the frame bound are
+    /// `RequestNotSent`, `ConnectionClosed` and `RequestTooLarge`. Any other
+    /// reply comes back as it came, whatever its type: the caller knows what
+    /// its request expects, and the client does not.
+    /// (air/v0.1/client-raw-request.org)
+    pub fn request(self: *Client, msg_type: protocol.MessageType, body: []const u8) !Reply {
+        try self.send(msg_type, body);
+        const frame = (try protocol.readFrame(self.allocator, self.fd())) orelse
+            return error.ConnectionClosed;
+        if (frame.msg_type == .error_response) {
+            defer self.allocator.free(frame.body);
+            return self.handleErrorResponse(frame.body);
+        }
+        return .{ .msg_type = frame.msg_type, .body = frame.body, .allocator = self.allocator };
     }
 
     /// Publish an event to a topic. Returns the assigned offset.
@@ -984,4 +1024,83 @@ test "Client: a send timeout ends the write as RequestNotSent" {
     @memset(value, 'v');
 
     try testing.expectError(error.RequestNotSent, p.client.publish("t", null, value));
+}
+
+// ── A request whose opcode the server defines (air/v0.1/client-raw-request.org)
+
+test "Client.request: a server-defined request's reply comes back as it came" {
+    var p = try TestPeer.open();
+    defer p.client.deinit();
+    defer p.close();
+
+    const grant: protocol.MessageType = @enumFromInt(protocol.embedder_request_first + 1);
+    const granted: protocol.MessageType = @enumFromInt(protocol.embedder_response_first + 1);
+
+    try p.queue(granted, "{\"token\":\"t-1\"}");
+    const reply = try p.client.request(grant, "{\"cred\":\"c-0\"}");
+    defer reply.deinit();
+    try testing.expectEqual(granted, reply.msg_type);
+    try testing.expectEqualStrings("{\"token\":\"t-1\"}", reply.body);
+
+    // The opcode and the body went out exactly as given.
+    const req = try p.received();
+    defer testing.allocator.free(req.body);
+    try testing.expectEqual(grant, req.msg_type);
+    try testing.expectEqualStrings("{\"cred\":\"c-0\"}", req.body);
+
+    // And the stream still frames: the same client asks again.
+    try p.queue(granted, "{\"token\":\"t-2\"}");
+    const again = try p.client.request(grant, "{}");
+    defer again.deinit();
+    try testing.expectEqualStrings("{\"token\":\"t-2\"}", again.body);
+    const req2 = try p.received();
+    testing.allocator.free(req2.body);
+}
+
+test "Client.request: an error_response is mapped as every method maps it" {
+    var p = try TestPeer.open();
+    defer p.client.deinit();
+    defer p.close();
+
+    const op: protocol.MessageType = @enumFromInt(protocol.embedder_request_first);
+
+    // A code Ever never sends: the fallback tag, the code kept.
+    try p.queue(.error_response, "{\"code\":429,\"message\":\"slow down\"}");
+    try testing.expectError(error.ServerError, p.client.request(op, "{}"));
+    try testing.expectEqual(@as(u16, 429), p.client.lastError().?.code);
+    try testing.expectEqualStrings("slow down", p.client.lastError().?.message);
+
+    // A code Ever does send: its own tag.
+    try p.queue(.error_response, "{\"code\":409,\"message\":\"taken\"}");
+    try testing.expectError(error.Conflict, p.client.request(op, "{}"));
+    try testing.expectEqual(@as(u16, 409), p.client.lastError().?.code);
+
+    // An answer that is not an error clears the retained one.
+    try p.queue(@enumFromInt(protocol.embedder_response_first), "{}");
+    const reply = try p.client.request(op, "{}");
+    reply.deinit();
+    try testing.expect(p.client.lastError() == null);
+
+    for (0..3) |_| {
+        const req = try p.received();
+        testing.allocator.free(req.body);
+    }
+}
+
+test "Client.request: a failed write and a lost reply wear the same tags as publish's" {
+    ignoreSigpipe();
+    const op: protocol.MessageType = @enumFromInt(protocol.embedder_request_first);
+    {
+        var p = try TestPeer.open();
+        defer p.client.deinit();
+        defer p.close();
+        if (std.os.linux.errno(std.os.linux.shutdown(p.fd, std.os.linux.SHUT.WR)) != .SUCCESS) return error.ShutdownFailed;
+        try testing.expectError(error.ConnectionClosed, p.client.request(op, "{}"));
+    }
+    {
+        var p = try TestPeer.open();
+        defer p.client.deinit();
+        p.close();
+        try testing.expectError(error.RequestNotSent, p.client.request(op, "{}"));
+    }
 }
