@@ -75,6 +75,10 @@ pub const Config = struct {
     /// Forwarded to `store.Config.file_permissions`: the mode of every file
     /// the store creates. (air/v0.1/store-file-permissions.org)
     file_permissions: Io.File.Permissions = .default_file,
+    /// Forwarded to `store.Config.read_only`: open without the means to
+    /// write, so `publish`, `createTopic` and `deleteTopic` are
+    /// `error.ReadOnly`. (air/v0.1/store-read-only-open.org)
+    read_only: bool = false,
 };
 
 /// The byte bound the store's own scans read within: the hook daemon's
@@ -200,6 +204,7 @@ pub const TopicManager = struct {
             .sync_on_append = config.sync_on_append,
             .exclusive = config.exclusive,
             .file_permissions = config.file_permissions,
+            .read_only = config.read_only,
         });
 
         var manager = TopicManager{
@@ -1748,4 +1753,40 @@ test "countPatternByOffset reads a run of large records within its chunk bound" 
     var peak: PeakAllocator = .{ .child = std.testing.allocator };
     try std.testing.expectEqual(@as(u64, 40), try tm.countPatternByOffset(peak.allocator(), "big.", 0, 1000));
     try std.testing.expect(peak.peak <= internal_scan_max_bytes + "big.x".len + value.len + 16 * 1024);
+}
+
+test "TopicManager read_only: reads answer, every write is error.ReadOnly" {
+    // (air/v0.1/store-read-only-open.org)
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    {
+        var tm = try TopicManager.init(std.testing.allocator, io, tmp.dir, .{ .sync_on_append = false });
+        defer tm.deinit();
+        try tm.createTopic("ro.topic");
+        _ = try tm.publish("ro.topic", null, "{\"n\":1}");
+    }
+    var tm = try TopicManager.init(std.testing.allocator, io, tmp.dir, .{ .sync_on_append = false, .read_only = true });
+    defer tm.deinit();
+
+    const events = try tm.fetch(std.testing.allocator, "ro.topic", 0, 10);
+    defer {
+        for (events) |e| store.freeEvent(std.testing.allocator, e);
+        std.testing.allocator.free(events);
+    }
+    try std.testing.expectEqual(@as(usize, 1), events.len);
+    const topics = try tm.listTopics(std.testing.allocator);
+    defer {
+        for (topics) |t| std.testing.allocator.free(t.name);
+        std.testing.allocator.free(topics);
+    }
+    try std.testing.expectEqual(@as(usize, 1), topics.len);
+
+    try std.testing.expectError(error.ReadOnly, tm.publish("ro.topic", null, "{\"n\":2}"));
+    try std.testing.expectError(error.ReadOnly, tm.createTopic("ro.other"));
+    try std.testing.expectError(error.ReadOnly, tm.deleteTopic("ro.topic"));
+    // Refused writes leave the index as it was.
+    try std.testing.expect(!tm.hasTopic("ro.other"));
+    try std.testing.expect(!tm.isTopicDeleted("ro.topic"));
+    try std.testing.expectEqual(@as(?u64, 1), tm.topicEventCount("ro.topic"));
 }

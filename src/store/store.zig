@@ -133,6 +133,14 @@ pub const Config = struct {
     /// An embedder keeping a private store passes `.fromMode(0o600)`.
     /// (air/v0.1/store-file-permissions.org)
     file_permissions: File.Permissions = .default_file,
+    /// Open without the means to write: every segment opened read-only, no
+    /// lock taken, and `append` refused with `error.ReadOnly`. For a reader
+    /// of a store another process owns; it needs read permission alone.
+    /// The index is what recovery found at the open, as for any second
+    /// opener: re-open to see the owner's later appends. Refused with
+    /// `exclusive` (`error.ReadOnlyExclusive`), since a reader holding the
+    /// lock would keep the owner out. (air/v0.1/store-read-only-open.org)
+    read_only: bool = false,
 };
 
 /// The store's exclusion primitive, in one place so the CLI and an embedder
@@ -275,6 +283,7 @@ pub const Log = struct {
             .config = config,
             .mutex = .init,
         };
+        if (config.read_only and config.exclusive) return error.ReadOnlyExclusive;
         // Exclusion comes first: a refused opener must never have read
         // segment state it cannot trust.
         if (config.exclusive) log.lock_file = try acquireLockFile(io, dir, config.file_permissions);
@@ -304,6 +313,10 @@ pub const Log = struct {
     /// that arrives alone syncs immediately — nobody ever waits for a
     /// batch to form.
     pub fn append(self: *Log, topic: []const u8, key: ?[]const u8, value: []const u8) !u64 {
+        // The one write path: segments are created and written only here,
+        // the torn tail's new one included, so this refusal is the whole of
+        // a read-only open's guarantee. (air/v0.1/store-read-only-open.org)
+        if (self.config.read_only) return error.ReadOnly;
         self.mutex.lockUncancelable(self.io);
 
         const offset = self.appendLocked(topic, key, value) catch |err| {
@@ -664,7 +677,7 @@ pub const Log = struct {
         var last_whole_end: u64 = 0;
         for (seg_names.items) |name| {
             const base_offset = std.fmt.parseInt(u64, name[0 .. name.len - 4], 10) catch continue;
-            const file = self.dir.openFile(self.io, name, .{ .mode = .read_write }) catch continue;
+            const file = self.dir.openFile(self.io, name, .{ .mode = if (self.config.read_only) .read_only else .read_write }) catch continue;
             const stat = file.stat(self.io) catch { file.close(self.io); continue; };
             var seg = Segment{ .base_offset = base_offset, .file = file, .size = stat.size };
             last_whole_end = self.buildPositionIndex(&seg) catch { seg.deinit(self.allocator, self.io); continue; };
@@ -1422,4 +1435,58 @@ test "classifyFlock: only EWOULDBLOCK is a live holder" {
     try std.testing.expectEqual(FlockOutcome.unsupported, classifyFlock(.INVAL));
     try std.testing.expectEqual(FlockOutcome.interrupted, classifyFlock(.INTR));
     try std.testing.expectEqual(FlockOutcome.failed, classifyFlock(.BADF));
+}
+
+// ── An open that cannot write (air/v0.1/store-read-only-open.org) ──────────
+
+test "Log read_only: reads a store it cannot write, refuses to append, and changes nothing" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const name = "00000000000000000000.log";
+    {
+        var log = try Log.init(std.testing.allocator, io, tmp.dir, .{ .sync_on_append = false });
+        defer log.deinit();
+        for ([_][]const u8{ "a", "b", "c" }) |v| _ = try log.append("t", null, v);
+    }
+    // Read permission alone, as a reader in another account might have.
+    try tmp.dir.setFilePermissions(io, name, .fromMode(0o444), .{});
+    defer tmp.dir.setFilePermissions(io, name, .fromMode(0o644), .{}) catch {};
+    const size = (try tmp.dir.statFile(io, name, .{})).size;
+
+    var log = try Log.init(std.testing.allocator, io, tmp.dir, .{ .sync_on_append = false, .read_only = true });
+    defer log.deinit();
+    try std.testing.expectEqual(@as(u64, 3), log.next_offset);
+    for ([_][]const u8{ "a", "b", "c" }, 0..) |v, i| {
+        const e = (try log.read(std.testing.allocator, i)).?;
+        defer freeEvent(std.testing.allocator, e);
+        try std.testing.expectEqualStrings(v, e.value);
+    }
+    try std.testing.expectError(error.ReadOnly, log.append("t", null, "d"));
+    try std.testing.expectEqual(@as(usize, 1), try countSegmentFilesForTest(tmp.dir));
+    try std.testing.expectEqual(size, (try tmp.dir.statFile(io, name, .{})).size);
+}
+
+test "Log read_only over a torn tail creates nothing and changes no size" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tearThirdRecordForTest(tmp.dir, 8);
+    const torn_size = (try tmp.dir.statFile(io, "00000000000000000000.log", .{})).size;
+
+    var log = try Log.init(std.testing.allocator, io, tmp.dir, .{ .sync_on_append = false, .read_only = true });
+    defer log.deinit();
+    try std.testing.expectEqual(@as(u64, 2), log.next_offset);
+    try std.testing.expectError(error.ReadOnly, log.append("t", null, "x"));
+    try std.testing.expectEqual(@as(usize, 1), try countSegmentFilesForTest(tmp.dir));
+    try std.testing.expectEqual(torn_size, (try tmp.dir.statFile(io, "00000000000000000000.log", .{})).size);
+}
+
+test "Log read_only with exclusive is refused" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try std.testing.expectError(error.ReadOnlyExclusive, Log.init(std.testing.allocator, io, tmp.dir, .{ .read_only = true, .exclusive = true }));
+    // Refused before the lock: no ever.lock was created.
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, lock_file_name, .{}));
 }
