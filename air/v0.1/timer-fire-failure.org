@@ -47,3 +47,6 @@ It is the cadence the timer's owner chose for it: a timer every five minutes tha
 
 * History
 - 2026-11-26: Drafted from Reverie's E11 and E12. Checked at =293fd52d=.
+- 2026-11-26: Implemented as =a738c5a4=. Negative controls: without the =shouldFire= check three ticks make three attempts where one is expected (=expected 1, found 3=); without the validation =TimerTable.add= takes a script path (=expected error.InvalidName, found void=) and the wire test gets no error where it expects 400. =zig build test= 214/214; at =0.18.0-dev.1005= the library suite passes, 125 and 62.
+
+  Not verified: a live =ever start= running a failing timer across several intervals; the cadence is asserted on the daemon's =tick= directly. State left at =draft= for the owner to move.
