@@ -467,6 +467,21 @@ pub const Log = struct {
     /// log: records appended after the snapshot are the next call's to
     /// find.
     pub fn readBatch(self: *Log, allocator: Allocator, start_offset: u64, max_count: u32) ![]Event {
+        return self.readBatchBounded(allocator, start_offset, max_count, null);
+    }
+
+    /// `readBatch`, stopping as well before the record whose payload — its
+    /// topic, key and value, the bytes allocated for it — would take the
+    /// batch's payloads past `max_bytes`. Always at least one record when
+    /// one is there, so a caller always moves. `null` is no byte bound.
+    ///
+    /// The bound is applied in the snapshot, before anything is allocated:
+    /// a record's extent is the next record's position, or the segment's
+    /// size for its last. After a crash that tore a segment's tail, the last
+    /// recovered record's extent runs over the torn bytes to the segment's
+    /// end; that over-counts, which can only end a batch early.
+    /// (air/v0.1/fetch-pattern-byte-bound.org)
+    pub fn readBatchBounded(self: *Log, allocator: Allocator, start_offset: u64, max_count: u32, max_bytes: ?u64) ![]Event {
         var refs: std.ArrayList(RecordRef) = .empty;
         defer refs.deinit(allocator);
 
@@ -475,21 +490,31 @@ pub const Log = struct {
             defer self.mutex.unlock(self.io);
             var offset = start_offset;
             var remaining: u32 = max_count;
-            while (remaining > 0 and offset < self.next_offset) {
+            var bytes: u64 = 0;
+            snapshot: while (remaining > 0 and offset < self.next_offset) {
                 const seg = self.findSegmentForOffset(offset) orelse break;
                 const local_start = offset - seg.base_offset;
                 const available = seg.eventCount() - local_start;
                 const to_read: u64 = @min(available, remaining);
 
-                countRead(@intCast(to_read));
                 try refs.ensureUnusedCapacity(allocator, @intCast(to_read));
-                for (0..to_read) |i| refs.appendAssumeCapacity(.{
-                    .file = seg.file,
-                    .pos = seg.positions.items[@intCast(local_start + i)],
-                });
+                for (0..to_read) |i| {
+                    const local: usize = @intCast(local_start + i);
+                    const pos = seg.positions.items[local];
+                    if (max_bytes) |limit| {
+                        const end = if (local + 1 < seg.positions.items.len) seg.positions.items[local + 1] else seg.size;
+                        const payload = (end - pos) -| Event.header_size;
+                        if (refs.items.len > 0 and bytes + payload > limit) break :snapshot;
+                        bytes += payload;
+                    }
+                    refs.appendAssumeCapacity(.{ .file = seg.file, .pos = pos });
+                }
                 offset += to_read;
                 remaining -= @intCast(to_read);
             }
+            // What the snapshot took, still under the lock and before any
+            // read: tests order themselves on this count.
+            countRead(refs.items.len);
         }
 
         self.testReadHold();
@@ -1176,4 +1201,40 @@ test "Log: reopened with another mode, existing files keep theirs and new ones t
 
     try std.testing.expectEqual(@as(u32, 0o664), try modeForTest(tmp.dir, first));
     try std.testing.expectEqual(@as(u32, 0o600), try modeForTest(tmp.dir, "00000000000000000002.log"));
+}
+
+// ── A batch bounded by bytes (air/v0.1/fetch-pattern-byte-bound.org) ───────
+
+test "Log readBatchBounded: a byte budget ends the batch, across a segment's end too" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    // Records of 127, 227, 327 and 427 bytes against a 700-byte segment:
+    // the first three fill segment 0 (681 bytes), the fourth rolls. Payloads
+    // are the record less its 26-byte header: 101, 201, 301, 401.
+    var log = try Log.init(std.testing.allocator, io, tmp.dir, .{ .max_segment_size = 700, .sync_on_append = false });
+    defer log.deinit();
+    var value: [400]u8 = undefined;
+    @memset(&value, 'v');
+    for ([_]usize{ 100, 200, 300, 400 }) |n| _ = try log.append("t", null, value[0..n]);
+    try std.testing.expectEqual(@as(usize, 2), log.segments.items.len);
+
+    const Case = struct { start: u64, count: u32, budget: ?u64, want: usize };
+    for ([_]Case{
+        .{ .start = 0, .count = 10, .budget = null, .want = 4 }, // no bound: the count
+        .{ .start = 0, .count = 3, .budget = 100_000, .want = 3 }, // the count binds first
+        .{ .start = 0, .count = 10, .budget = 302, .want = 2 }, // 101 + 201 fit exactly
+        .{ .start = 0, .count = 10, .budget = 301, .want = 1 },
+        .{ .start = 0, .count = 10, .budget = 0, .want = 1 }, // always one
+        .{ .start = 2, .count = 10, .budget = 702, .want = 2 }, // segment 0's last + segment 1's first
+        .{ .start = 2, .count = 10, .budget = 701, .want = 1 },
+    }) |c| {
+        const events = try log.readBatchBounded(std.testing.allocator, c.start, c.count, c.budget);
+        defer {
+            for (events) |e| freeEvent(std.testing.allocator, e);
+            std.testing.allocator.free(events);
+        }
+        try std.testing.expectEqual(c.want, events.len);
+        for (events, 0..) |e, i| try std.testing.expectEqual(c.start + i, e.offset);
+    }
 }

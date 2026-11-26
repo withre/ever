@@ -77,6 +77,18 @@ pub const Config = struct {
     file_permissions: Io.File.Permissions = .default_file,
 };
 
+/// The byte bound the store's own scans read within: the hook daemon's
+/// pattern deliveries, and `countPatternByOffset`'s chunks. 16 MiB is the
+/// protocol's frame bound, so the largest record a client can publish is
+/// read in a chunk of its own rather than refused, and a run of them is not
+/// read 256 at a time. (air/v0.1/fetch-pattern-byte-bound.org)
+pub const internal_scan_max_bytes: u64 = 16 * 1024 * 1024;
+
+/// The bytes a read allocates for an event: its topic, key and value.
+fn payloadSize(evt: Event) u64 {
+    return evt.topic.len + (if (evt.key) |k| k.len else 0) + evt.value.len;
+}
+
 /// Information about a topic for listing purposes.
 pub const TopicListEntry = struct {
     name: []const u8,
@@ -637,6 +649,27 @@ pub const TopicManager = struct {
         start_offset: u64,
         max_count: u32,
     ) !PatternScan {
+        return self.fetchPatternByOffsetBounded(allocator, pattern, start_offset, max_count, null);
+    }
+
+    /// `fetchPatternByOffset`, bounded by bytes as well as by count: the
+    /// payload bytes — topic, key and value — of the events it returns stay
+    /// within `max_bytes`, except that the first match is always returned,
+    /// whatever its size, so a caller always moves. A match that would take
+    /// them past the bound ends the scan before it, the watermark stopping
+    /// there exactly as it stops before the first undelivered match when
+    /// the count fills. Each chunk is read within the bytes left, so what
+    /// the call holds at once, kept and read, is within `max_bytes` plus one
+    /// record. `null` is no byte bound: `fetchPatternByOffset`.
+    /// (air/v0.1/fetch-pattern-byte-bound.org)
+    pub fn fetchPatternByOffsetBounded(
+        self: *TopicManager,
+        allocator: Allocator,
+        pattern: []const u8,
+        start_offset: u64,
+        max_count: u32,
+        max_bytes: ?u64,
+    ) !PatternScan {
         // No lock: this path reads the log directly, and the log serializes
         // its own readers against appenders — readBatch snapshots the
         // positions it needs under Log.mutex and does its disk I/O outside
@@ -648,23 +681,36 @@ pub const TopicManager = struct {
         errdefer { for (events.items) |e| store.freeEvent(allocator, e); events.deinit(allocator); }
 
         var cursor = start_offset;
+        // Payload bytes of the events kept, for the byte bound.
+        var held: u64 = 0;
         // Captured once: the scan examines [start_offset, next) as it stood
         // at entry. Events appended during the scan are the next call's to
         // find — the same per-call semantics the lock used to impose.
         const next = self.log.nextOffset();
-        while (events.items.len < max_count and cursor < next) {
+        scan: while (events.items.len < max_count and cursor < next) {
+            // With the bytes spent no further match can be kept, so stop
+            // reading, as the count's condition stops it when the count
+            // fills. (Until something is kept the first match always is.)
+            const bytes_left: ?u64 = if (max_bytes) |limit| limit -| held else null;
+            if (bytes_left) |left| if (left == 0 and events.items.len > 0) break;
             // Read in chunks to bound memory; readBatch returns up to chunk size.
             // The `+ 16` slack lets us read a few extra entries to absorb
             // marker/tombstone skips so the buffer can still reach `max_count`
             // deliverable events without an extra round-trip. Capped at
             // `next - cursor` so a batch never returns records appended
-            // after this scan began.
+            // after this scan began. With a byte bound the chunk is read
+            // within the bytes left as well, at least one record.
             const room: u64 = @min(@as(u64, max_count) - events.items.len + 16, 256);
             const chunk: u32 = @intCast(@min(room, next - cursor));
-            const batch = try self.log.readBatch(allocator, cursor, chunk);
+            const batch = try self.log.readBatchBounded(allocator, cursor, chunk, bytes_left);
             defer allocator.free(batch);
             if (batch.len == 0) break;
-            for (batch, 0..) |evt, idx| {
+            // Every event of the batch is freed or kept: on an error return
+            // the ones not yet reached are freed here.
+            var idx: usize = 0;
+            errdefer for (batch[idx..]) |rest| store.freeEvent(allocator, rest);
+            while (idx < batch.len) : (idx += 1) {
+                const evt = batch[idx];
                 if (evt.value.len == 0) {
                     // Marker / tombstone — not user-visible.
                     cursor = evt.offset + 1;
@@ -676,21 +722,25 @@ pub const TopicManager = struct {
                     store.freeEvent(allocator, evt);
                     continue;
                 }
-                if (events.items.len >= max_count) {
-                    // Buffer full. Free this and the remaining un-iterated
-                    // batch entries and bail out. We deliberately do NOT
-                    // advance `cursor` past these events: this fn returns
-                    // only delivered events, and the daemon advances the
-                    // hook's persistent cursor based on `event.offset + 1`
-                    // of those — so undelivered offsets are re-read on the
-                    // next call.
-                    store.freeEvent(allocator, evt);
-                    for (batch[idx + 1 ..]) |rest| store.freeEvent(allocator, rest);
-                    break;
+                const size = payloadSize(evt);
+                const over_bytes = if (max_bytes) |limit|
+                    events.items.len > 0 and held + size > limit
+                else
+                    false;
+                if (events.items.len >= max_count or over_bytes) {
+                    // Buffer full, by count or by bytes. Free this and the
+                    // remaining un-iterated batch entries and bail out. We
+                    // deliberately do NOT advance `cursor` past this match:
+                    // this fn returns only delivered events, and the daemon
+                    // advances the hook's persistent cursor based on
+                    // `event.offset + 1` of those — so undelivered offsets
+                    // are re-read on the next call.
+                    for (batch[idx..]) |rest| store.freeEvent(allocator, rest);
+                    break :scan;
                 }
-                cursor = evt.offset + 1;
-                errdefer store.freeEvent(allocator, evt);
                 try events.append(allocator, evt);
+                cursor = evt.offset + 1;
+                held += size;
             }
         }
         return .{ .events = try events.toOwnedSlice(allocator), .watermark = cursor };
@@ -719,7 +769,9 @@ pub const TopicManager = struct {
         var cursor = start_offset;
         const next = self.log.nextOffset();
         while (count < cap and cursor < next) {
-            const batch = try self.log.readBatch(allocator, cursor, @intCast(@min(256, next - cursor)));
+            // Values and all, to read a topic: so within a byte bound, or a
+            // run of large records costs 256 of them in hand per chunk.
+            const batch = try self.log.readBatchBounded(allocator, cursor, @intCast(@min(256, next - cursor)), internal_scan_max_bytes);
             defer allocator.free(batch);
             if (batch.len == 0) break;
             for (batch) |evt| {
@@ -1530,4 +1582,170 @@ test "TopicManager forwards file_permissions to the files the store creates" {
         const st = try tmp.dir.statFile(io, name, .{});
         try std.testing.expectEqual(@as(u32, 0o600), @as(u32, @intCast(st.permissions.toMode() & 0o777)));
     }
+}
+
+// ── A scan bounded by bytes (air/v0.1/fetch-pattern-byte-bound.org) ────────
+
+fn freeScanForTest(scan: TopicManager.PatternScan) void {
+    for (scan.events) |e| store.freeEvent(std.testing.allocator, e);
+    std.testing.allocator.free(scan.events);
+}
+
+test "fetchPatternByOffsetBounded: payloads stay within the bound, and resuming returns the rest" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var tm = try TopicManager.init(std.testing.allocator, io, tmp.dir, .{ .sync_on_append = false });
+    defer tm.deinit();
+    try tm.createTopic("a.x");
+    try tm.createTopic("b.y");
+
+    var value: [1000]u8 = undefined;
+    @memset(&value, 'v');
+    // Payloads of the a.x events: 3 + the value, so 103, 103, 303, 103. The
+    // b.y events and the markers are ruled out between them.
+    const m0 = try tm.publish("a.x", null, value[0..100]);
+    _ = try tm.publish("b.y", null, value[0..1000]);
+    const m1 = try tm.publish("a.x", null, value[0..100]);
+    const m2 = try tm.publish("a.x", null, value[0..300]);
+    _ = try tm.publish("b.y", null, value[0..50]);
+    const m3 = try tm.publish("a.x", null, value[0..100]);
+
+    // 103 + 103 fit 250; the 303 does not, so the scan stops before it.
+    const first = try tm.fetchPatternByOffsetBounded(std.testing.allocator, "a.", 0, 10, 250);
+    defer freeScanForTest(first);
+    try std.testing.expectEqual(@as(usize, 2), first.events.len);
+    try std.testing.expectEqual(m0, first.events[0].offset);
+    try std.testing.expectEqual(m1, first.events[1].offset);
+    try std.testing.expectEqual(m2, first.watermark); // not past the match it did not return
+
+    // From the watermark the 303 is first, and the first match is always
+    // returned. It spends the bound, so the scan reads no further: the
+    // watermark is one past it, short of the b.y record it never examined.
+    const second = try tm.fetchPatternByOffsetBounded(std.testing.allocator, "a.", first.watermark, 10, 250);
+    defer freeScanForTest(second);
+    try std.testing.expectEqual(@as(usize, 1), second.events.len);
+    try std.testing.expectEqual(m2, second.events[0].offset);
+    try std.testing.expectEqual(m2 + 1, second.watermark);
+
+    const third = try tm.fetchPatternByOffsetBounded(std.testing.allocator, "a.", second.watermark, 10, 250);
+    defer freeScanForTest(third);
+    try std.testing.expectEqual(@as(usize, 1), third.events.len);
+    try std.testing.expectEqual(m3, third.events[0].offset);
+    try std.testing.expectEqual(tm.log.nextOffset(), third.watermark);
+
+    // Together, the three calls returned what one unbounded call does.
+    const whole = try tm.fetchPatternByOffset(std.testing.allocator, "a.", 0, 10);
+    defer freeScanForTest(whole);
+    try std.testing.expectEqual(@as(usize, 4), whole.events.len);
+    try std.testing.expectEqual(third.watermark, whole.watermark);
+}
+
+test "fetchPatternByOffsetBounded: a first match larger than the bound is returned alone" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var tm = try TopicManager.init(std.testing.allocator, io, tmp.dir, .{ .sync_on_append = false });
+    defer tm.deinit();
+    try tm.createTopic("a.x");
+    const big = try tm.publish("a.x", null, "a value larger than ten bytes");
+    const next = try tm.publish("a.x", null, "v");
+
+    const scan = try tm.fetchPatternByOffsetBounded(std.testing.allocator, "a.", 0, 10, 10);
+    defer freeScanForTest(scan);
+    try std.testing.expectEqual(@as(usize, 1), scan.events.len);
+    try std.testing.expectEqual(big, scan.events[0].offset);
+    try std.testing.expectEqual(next, scan.watermark);
+}
+
+/// Counts the bytes live through it and the most ever live at once.
+const PeakAllocator = struct {
+    child: Allocator,
+    live: usize = 0,
+    peak: usize = 0,
+
+    fn allocator(self: *PeakAllocator) Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    fn note(self: *PeakAllocator, grew: usize, shrank: usize) void {
+        self.live = self.live + grew - shrank;
+        self.peak = @max(self.peak, self.live);
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *PeakAllocator = @ptrCast(@alignCast(ctx));
+        const ptr = self.child.vtable.alloc(self.child.ptr, len, alignment, ret_addr) orelse return null;
+        self.note(len, 0);
+        return ptr;
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const self: *PeakAllocator = @ptrCast(@alignCast(ctx));
+        if (!self.child.vtable.resize(self.child.ptr, memory, alignment, new_len, ret_addr)) return false;
+        self.note(new_len, memory.len);
+        return true;
+    }
+
+    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        const self: *PeakAllocator = @ptrCast(@alignCast(ctx));
+        const ptr = self.child.vtable.remap(self.child.ptr, memory, alignment, new_len, ret_addr) orelse return null;
+        self.note(new_len, memory.len);
+        return ptr;
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *PeakAllocator = @ptrCast(@alignCast(ctx));
+        self.child.vtable.free(self.child.ptr, memory, alignment, ret_addr);
+        self.note(0, memory.len);
+    }
+};
+
+test "fetchPatternByOffsetBounded: the bytes in hand stay within the bound plus one record" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var tm = try TopicManager.init(std.testing.allocator, io, tmp.dir, .{ .sync_on_append = false });
+    defer tm.deinit();
+    try tm.createTopic("big.x");
+    const value = try std.testing.allocator.alloc(u8, 64 * 1024);
+    defer std.testing.allocator.free(value);
+    @memset(value, 'v');
+    for (0..40) |_| _ = try tm.publish("big.x", null, value);
+    const record: usize = "big.x".len + value.len;
+    const bound: u64 = 256 * 1024;
+
+    // Unbounded, a count of 30 reads its chunk of up to 46 records whole.
+    var unbounded: PeakAllocator = .{ .child = std.testing.allocator };
+    const all = try tm.fetchPatternByOffset(unbounded.allocator(), "big.", 0, 30);
+    for (all.events) |e| store.freeEvent(unbounded.allocator(), e);
+    unbounded.allocator().free(all.events);
+    try std.testing.expect(unbounded.peak > 30 * record);
+
+    // Bounded, the same count: what is live at once, kept and read, is the
+    // bound plus one record, and a little bookkeeping.
+    var bounded: PeakAllocator = .{ .child = std.testing.allocator };
+    const some = try tm.fetchPatternByOffsetBounded(bounded.allocator(), "big.", 0, 30, bound);
+    for (some.events) |e| store.freeEvent(bounded.allocator(), e);
+    bounded.allocator().free(some.events);
+    try std.testing.expectEqual(@as(usize, 3), some.events.len);
+    try std.testing.expect(bounded.peak <= bound + record + 16 * 1024);
+}
+
+test "countPatternByOffset reads a run of large records within its chunk bound" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var tm = try TopicManager.init(std.testing.allocator, io, tmp.dir, .{ .sync_on_append = false });
+    defer tm.deinit();
+    try tm.createTopic("big.x");
+    const value = try std.testing.allocator.alloc(u8, 1024 * 1024);
+    defer std.testing.allocator.free(value);
+    @memset(value, 'v');
+    // 40 MiB of records: a 256-record chunk would hold all of them at once.
+    for (0..40) |_| _ = try tm.publish("big.x", null, value);
+
+    var peak: PeakAllocator = .{ .child = std.testing.allocator };
+    try std.testing.expectEqual(@as(u64, 40), try tm.countPatternByOffset(peak.allocator(), "big.", 0, 1000));
+    try std.testing.expect(peak.peak <= internal_scan_max_bytes + "big.x".len + value.len + 16 * 1024);
 }

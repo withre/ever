@@ -1040,7 +1040,10 @@ pub const HookDaemon = struct {
         // `dispatched_all`.
         var watermark: u64 = hook.cursor;
         const events = if (is_pattern) blk: {
-            const scan = try self.topic_manager.fetchPatternByOffset(self.allocator, pattern, hook.cursor, 100);
+            // Bounded by bytes as well as count: a hook behind a run of large
+            // records would otherwise hold up to 116 of them per tick.
+            // (air/v0.1/fetch-pattern-byte-bound.org)
+            const scan = try self.topic_manager.fetchPatternByOffsetBounded(self.allocator, pattern, hook.cursor, 100, topic_mod.internal_scan_max_bytes);
             watermark = scan.watermark;
             break :blk scan.events;
         } else try self.topic_manager.fetch(self.allocator, pattern, hook.cursor, 100);
