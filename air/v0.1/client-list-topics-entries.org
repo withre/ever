@@ -1,0 +1,17 @@
+#+title: =Client.listTopics= Returns Whether a Topic Is Deleted, Not a Display String
+#+state: draft
+#+FILETAGS: :client:protocol:embedder:
+
+* Summary
+The wire's =ListTopicsResponse= carries ={name, deleted}= for each topic. =Client.listTopics= returns =[][]const u8= and appends =" (deleted)"= to a deleted topic's name "for display", so a library caller must parse a display string to learn a structured fact — the defect =client-as-library-citizen.org= removed from the client's errors, in another method. Return the entries, and let the CLI format them.
+
+/Who is asking./ Reverie's E13 (=~/.local/state/ace-reverie/EVER-ISSUES.md=; its round-32 reader's F1): its A8 parses the suffix today, exactly, because =validateTopicName= admits no space or parenthesis. The structured mark is reachable already through =Client.status()=, which is heavier. Checked at =main= =0acb5dfb18e0=.
+
+* Options
+- *(a) Change =listTopics= to return =ListTopicsResult{ topics: []TopicEntry{ name, deleted }, … }=* with =deinit=, and move the suffix into =main.zig='s =topic list=. One library method, structured; the CLI's output is byte for byte what it was. Breaks every caller at its next pin: in tree, =main.zig= alone; out of tree, Reverie's A8, whose parse disappears.
+- *(b) Add =listTopicEntries= beside it.* Nothing breaks; the display-string method stays in the library for the next caller to parse.
+
+*Recommendation: (a).* The client is library API, and a method that formats for a terminal is the CLI's code living in the library; keeping it beside a structured twin keeps the defect available. Why not (b): its only advantage is that A8 need not change, and A8 is better for changing. *Not implemented*: it breaks a consumer's call at the next pin, and the reporter marks it the owner's to order.
+
+* History
+- 2026-11-26: Drafted from Reverie's E13. Not implemented, pending the owner.

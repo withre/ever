@@ -1,0 +1,27 @@
+#+title: A Hook Runs for an Event of Any Size
+#+state: draft
+#+FILETAGS: :subscriber:orchestrator:bug:
+
+* Summary
+Every hook exits 127 for an event whose envelope is larger than about 128 KiB, and runs for none of them. The daemon builds one shell string — =cd '<cwd>' && … EVER_DATA='<envelope>' exec <command>= — and passes it to =/bin/sh -c= as a single =argv= element; Linux refuses any single =argv= or =envp= string longer than =MAX_ARG_STRLEN= (32 pages, 128 KiB on 4 KiB pages), so =execve= fails with =E2BIG= and the child exits 127. The envelope is delivered on stdin as well, through a pipe, so the bytes are not lost for want of a channel; they are lost because one channel cannot carry them and takes the other down with it. *A decision is needed before this is fixed*, because the fix changes what a hook script can rely on: below, with a recommendation.
+
+/Found/ while checking =fetch-pattern-byte-bound.org= against =ever start=: a pattern hook delivered three 8 MiB events and a small one, in order, and three of the four executions failed. At =b7203ffff4f2=, before any change of this session: a 100 KB event ran, a 140 KB one exited 127. Reverie stores values up to 15 MiB; any of its own hooks (or the ACE stack's) that match such a record fail silently, counted only as a failure in =ever hook list=.
+
+* What is there now
+- =hook-test-harness.org= (=ready=), fact 13, documents the shell string and pins =$EVER_DATA= byte-identical to stdin; its criterion 1 asserts that identity. =hook-gc-and-lease.org= uses =$EVER_DATA= in its filter-hook example.
+- The limit is per string, so splitting =EVER_DATA= across the shell string differently, or moving it into =envp=, meets the same 128 KiB bound: an =envp= string is capped like an =argv= one.
+
+* Options
+- *(a) Omit =EVER_DATA= above a size, and say so.* Above a bound well under the limit (64 KiB, say), the daemon leaves =EVER_DATA= unset and sets =EVER_DATA_OMITTED=1= (or the envelope's size); stdin carries the envelope as for every event. A script that reads stdin works for every size; one that reads =$EVER_DATA= works as today below the bound and sees it unset above it, instead of never running. Cost: =EVER_DATA= stops being unconditional, and =hook-test-harness.org='s identity pin becomes "identical, or omitted and flagged".
+- *(b) Stop inlining it: pass =EVER_DATA= as a path.* Write the envelope to a temporary file and set =EVER_DATA_FILE=. Every size works the same way, but every hook script that reads =$EVER_DATA= breaks, at every size, and the daemon gains a file per execution to clean up.
+- *(c) Refuse to run, loudly.* Keep the string as it is and log the =E2BIG= with the event's size. Honest, and leaves every large event undelivered.
+
+*Recommendation: (a).* It is the only option under which nothing that works today stops working, and the one that makes the event's delivery independent of its size. Why not (b): it breaks every =$EVER_DATA= reader to fix the few events over the bound. Why not (c): it documents the failure instead of removing it.
+
+* Goals, under (a)
+- A hook runs for an event of any size the store holds; stdin carries the envelope.
+- Below the bound, =$EVER_DATA= is exactly as today.
+- Above it, =$EVER_DATA= is unset and a variable says why, so a script can tell "omitted" from "empty".
+
+* History
+- 2026-11-26: Drafted with the measurement above, while working on =fetch-pattern-byte-bound.org=. Not implemented: the choice between (a), (b) and (c) is the owner's, and touches =hook-test-harness.org= (=ready=).

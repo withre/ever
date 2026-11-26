@@ -1,0 +1,27 @@
+#+title: A Fetch Reply Fits the Frame Its Own Client Reads
+#+state: draft
+#+FILETAGS: :protocol:subscriber:bug:
+
+* Summary
+The stock server encodes and writes a =fetch_ok= of any length, and the stock client's =readFrame= refuses a frame over =MAX_MESSAGE_SIZE= (16 MiB) before reading it. So a fetch whose events encode to more than 16 MiB — a hundred records of a few hundred KiB, the CLI's default count — is answered with a frame its own client refuses with =error.MessageTooLarge=, leaving the rest of the frame unread on the stream: the connection is unusable, and =ever sub= on that topic fails the same way every time it is run. This holds on every fetch path, exact and pattern. The server should send what fits. *A decision is needed first*, for one case: a single record whose encoding alone exceeds the frame.
+
+/Found/ as the optional half of Reverie's ask X (=fetch-pattern-byte-bound.org=), which took the store half and left this one, because =FetchRequest.max_bytes= alone does not close it. Checked at =main= =0acb5dfb18e0=.
+
+* What is there now
+- =handleFetch= resolves events by one of four paths, encodes a =FetchResponse= and writes it, whatever its size.
+- A record a client published over the wire fits one frame: its value travelled in a =publish= body no larger than the bound. The =fetch_ok= envelope around it is about fifty bytes larger than the =publish= envelope, so a value within that of the bound is publishable and not fetchable. A record an embedder appended in process has no bound at all.
+
+* Options for what fits
+- *Trim to fit.* Measure each event's encoded size, send the longest prefix that fits with the envelope, and report the scan watermark as one past the last event sent. Exact-topic clients already advance by what they receive; pattern clients resume from the watermark. Nothing that fits today changes.
+- *And =FetchRequest.max_bytes=*, optional and null by default, additive both ways as =scan_watermark= was: a client asks for less than the frame, and the server passes it to =fetchPatternByOffsetBounded= so it does not read what it will not send.
+
+* The case that needs a decision
+A single record whose encoding exceeds the frame cannot be sent whole on any path.
+- *(a) Answer 413 naming its offset.* =error.TooLarge= reaches the client with the offset in =lastError()='s message; a subscriber stops there, and can resume after it only by parsing the message.
+- *(b) Skip it, with the watermark past it, and say so in the reply* — a new optional =FetchResponse= field listing skipped offsets. Subscribers move; the record is never delivered over the wire.
+- *(c) Raise the bound for replies only.* The client accepts a reply larger than a request; it moves the edge rather than removing it.
+
+*Recommendation: trim to fit, =max_bytes=, and (b).* A subscriber that stops for ever on one record is the failure this document exists to remove; (b) keeps the stream moving and names what it could not carry, which the CLI can print. Why not (a): it turns a stuck connection into a stuck subscriber. Why not (c): an embedder's record has no bound, so a larger frame is only a later edge.
+
+* History
+- 2026-11-26: Drafted from the half of Reverie's ask X that =fetch-pattern-byte-bound.org= did not take. Measured against =ever start= at =0acb5dfb18e0=: three 6 MiB events published with =ever pub=, then =ever sub= on their topic exits 1 with =error: server response too large=; =--max 2= reads two of them. Not implemented: the single-record case is the owner's decision.
