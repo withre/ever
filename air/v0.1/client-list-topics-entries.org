@@ -15,3 +15,4 @@ The wire's =ListTopicsResponse= carries ={name, deleted}= for each topic. =Clien
 
 * History
 - 2026-11-26: Drafted from Reverie's E13. Not implemented, pending the owner.
+- 2026-11-26: The consumer's answer, from Reverie (reverie-orch): it has no reason to prefer the additive form (b). Its consolidated specification is being rewritten, so adopting structured ={name, deleted}= entries costs it nothing, and keeping both forms would only add a second way to read the same fact. That removes (b)'s one advantage, that A8 need not change. The change is still the owner's to order; Reverie has put this document's decision before him.
