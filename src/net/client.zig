@@ -209,11 +209,85 @@ pub const Client = struct {
     /// at the start of the next request and in `deinit`. `code == 0` with a
     /// fixed message when the error_response body did not parse.
     last_error: ?ServerErrorInfo = null,
+    /// Set by `setRequestMembers`; freed by `clearRequestMembers` and
+    /// `deinit`.
+    request_members: ?RequestMembers = null,
+
+    /// Members every request this client encodes carries beside its own.
+    const RequestMembers = struct {
+        /// The members as std.json writes their struct, `{"cred":"…"}`.
+        json: []u8,
+        /// Their names, for the conflict check. Static: a struct's fields.
+        names: []const []const u8,
+    };
 
     /// The retained `{code, message}` of the server error the most recent
     /// request ended in, or null if it did not end in one.
     pub fn lastError(self: *const Client) ?ServerErrorInfo {
         return self.last_error;
+    }
+
+    /// Members added to the body of every request this client encodes,
+    /// beside the request's own, until replaced or cleared. For what belongs
+    /// to the connection rather than to one request — a credential a server
+    /// built on `ever.protocol` reads from every request, say.
+    ///
+    /// `members` is a struct whose fields are the members, each encoded as
+    /// std.json encodes it; it is copied, so its values need not outlive the
+    /// call. A stock server ignores members it does not model. A member that
+    /// names one of a request's own fields makes that request fail with
+    /// `error.MemberConflict` before anything is written, so a member can
+    /// never stand in for a `topic`, `key` or `value`. Bodies given to
+    /// `request` are not touched: the caller writes those, member and all.
+    /// (air/v0.1/client-request-members.org)
+    pub fn setRequestMembers(self: *Client, members: anytype) !void {
+        const json = try protocol.encodeBody(self.allocator, members);
+        self.clearRequestMembers();
+        self.request_members = .{ .json = json, .names = memberNames(@TypeOf(members)) };
+    }
+
+    /// Drop the members `setRequestMembers` set. Requests go back to
+    /// carrying their own members alone.
+    pub fn clearRequestMembers(self: *Client) void {
+        if (self.request_members) |m| self.allocator.free(m.json);
+        self.request_members = null;
+    }
+
+    /// Encode a stock request: its own members, then `call_members` (a
+    /// `publishWith`'s), then the client's. A name given twice is refused
+    /// here — at compile time where both sides are types, before anything
+    /// is written where one side is the client's members — because a server
+    /// whose decoder keeps the last of two duplicates would let a member
+    /// stand in for one of the request's fields.
+    fn encodeRequest(self: *Client, req: anytype, call_members: anytype) ![]u8 {
+        const own = comptime memberNames(@TypeOf(req));
+        const call = comptime memberNames(@TypeOf(call_members));
+        comptime for (call) |name| for (own) |field| {
+            if (std.mem.eql(u8, name, field))
+                @compileError("member '" ++ name ++ "' is one of the request's own fields");
+        };
+        if (self.request_members) |m| for (m.names) |name| {
+            for (own) |field| if (std.mem.eql(u8, name, field)) return error.MemberConflict;
+            for (call) |field| if (std.mem.eql(u8, name, field)) return error.MemberConflict;
+        };
+
+        const body = try protocol.encodeBody(self.allocator, req);
+        if (call.len == 0 and self.request_members == null) return body;
+        defer self.allocator.free(body);
+
+        const call_json = try protocol.encodeBody(self.allocator, call_members);
+        defer self.allocator.free(call_json);
+        const client_json: []const u8 = if (self.request_members) |m| m.json else "{}";
+        return appendMembers(self.allocator, body, &.{ call_json, client_json });
+    }
+
+    /// Start a stock request: encode it with its members and write it.
+    fn sendRequest(self: *Client, msg_type: protocol.MessageType, req: anytype, call_members: anytype) !void {
+        // Before encoding, so a request refused there leaves no stale error.
+        self.clearLastError();
+        const body = try self.encodeRequest(req, call_members);
+        defer self.allocator.free(body);
+        try self.send(msg_type, body);
     }
 
     fn clearLastError(self: *Client) void {
@@ -277,9 +351,11 @@ pub const Client = struct {
         };
     }
 
-    /// Close the connection to the store and free the retained error, if any.
+    /// Close the connection to the store and free the retained error and
+    /// the request members, if any.
     pub fn deinit(self: *Client) void {
         self.clearLastError();
+        self.clearRequestMembers();
         self.stream.close(self.io);
     }
 
@@ -318,15 +394,24 @@ pub const Client = struct {
 
     /// Publish an event to a topic. Returns the assigned offset.
     pub fn publish(self: *Client, topic_name: []const u8, key: ?[]const u8, value: []const u8) !u64 {
+        return self.publishWith(topic_name, key, value, NoMembers{});
+    }
+
+    /// `publish`, with members of its own beside topic, key and value — for
+    /// what belongs to one message, as a hint a server built on
+    /// `ever.protocol` reads from it. `members` is a struct, as for
+    /// `setRequestMembers`; a field named `topic`, `key` or `value` is a
+    /// compile error, and one the client's members also name is
+    /// `error.MemberConflict` before anything is written. A stock server
+    /// ignores them: the event appended is the topic, key and value alone.
+    /// (air/v0.1/client-request-members.org)
+    pub fn publishWith(self: *Client, topic_name: []const u8, key: ?[]const u8, value: []const u8, members: anytype) !u64 {
         const req = protocol.PublishRequest{
             .topic = topic_name,
             .key = key,
             .value = value,
         };
-
-        const body = try protocol.encodeBody(self.allocator, req);
-        defer self.allocator.free(body);
-        try self.send(.publish, body);
+        try self.sendRequest(.publish, req, members);
 
         const frame = (try protocol.readFrame(self.allocator, self.fd())) orelse
             return error.ConnectionClosed;
@@ -377,9 +462,7 @@ pub const Client = struct {
     }
 
     fn doFetch(self: *Client, req: protocol.FetchRequest) !FetchResult {
-        const body = try protocol.encodeBody(self.allocator, req);
-        defer self.allocator.free(body);
-        try self.send(.fetch, body);
+        try self.sendRequest(.fetch, req, NoMembers{});
 
         const frame = (try protocol.readFrame(self.allocator, self.fd())) orelse
             return error.ConnectionClosed;
@@ -437,9 +520,7 @@ pub const Client = struct {
     /// Create a topic on the server.
     pub fn createTopic(self: *Client, name: []const u8) !void {
         const req = protocol.TopicRequest{ .topic = name };
-        const body = try protocol.encodeBody(self.allocator, req);
-        defer self.allocator.free(body);
-        try self.send(.create_topic, body);
+        try self.sendRequest(.create_topic, req, NoMembers{});
 
         const frame = (try protocol.readFrame(self.allocator, self.fd())) orelse
             return error.ConnectionClosed;
@@ -452,9 +533,7 @@ pub const Client = struct {
     /// Delete a topic on the server.
     pub fn deleteTopic(self: *Client, name: []const u8) !void {
         const req = protocol.TopicRequest{ .topic = name };
-        const body = try protocol.encodeBody(self.allocator, req);
-        defer self.allocator.free(body);
-        try self.send(.delete_topic, body);
+        try self.sendRequest(.delete_topic, req, NoMembers{});
 
         const frame = (try protocol.readFrame(self.allocator, self.fd())) orelse
             return error.ConnectionClosed;
@@ -512,9 +591,7 @@ pub const Client = struct {
     }
 
     fn sendRegisterHook(self: *Client, req: protocol.RegisterHookRequest) !u64 {
-        const body = try protocol.encodeBody(self.allocator, req);
-        defer self.allocator.free(body);
-        try self.send(.register_hook, body);
+        try self.sendRequest(.register_hook, req, NoMembers{});
 
         const frame = (try protocol.readFrame(self.allocator, self.fd())) orelse
             return error.ConnectionClosed;
@@ -531,9 +608,7 @@ pub const Client = struct {
     /// Unregister a hook by ID on the server.
     pub fn removeHook(self: *Client, id: u64) !void {
         const req = protocol.UnregisterHookRequest{ .id = id };
-        const body = try protocol.encodeBody(self.allocator, req);
-        defer self.allocator.free(body);
-        try self.send(.unregister_hook, body);
+        try self.sendRequest(.unregister_hook, req, NoMembers{});
 
         const frame = (try protocol.readFrame(self.allocator, self.fd())) orelse
             return error.ConnectionClosed;
@@ -545,7 +620,7 @@ pub const Client = struct {
 
     /// List all hooks on the server.
     pub fn listHooks(self: *Client) !ListHooksResult {
-        try self.send(.list_hooks, "{}");
+        try self.sendRequest(.list_hooks, NoMembers{}, NoMembers{});
 
         const frame = (try protocol.readFrame(self.allocator, self.fd())) orelse
             return error.ConnectionClosed;
@@ -606,7 +681,7 @@ pub const Client = struct {
 
     /// List all topics on the server.
     pub fn listTopics(self: *Client) ![][]const u8 {
-        try self.send(.list_topics, "{}");
+        try self.sendRequest(.list_topics, NoMembers{}, NoMembers{});
 
         const frame = (try protocol.readFrame(self.allocator, self.fd())) orelse
             return error.ConnectionClosed;
@@ -654,9 +729,7 @@ pub const Client = struct {
             .payload = payload,
             .persistent = persistent,
         };
-        const body = try protocol.encodeBody(self.allocator, req);
-        defer self.allocator.free(body);
-        try self.send(.add_timer, body);
+        try self.sendRequest(.add_timer, req, NoMembers{});
 
         const frame = (try protocol.readFrame(self.allocator, self.fd())) orelse
             return error.ConnectionClosed;
@@ -669,9 +742,7 @@ pub const Client = struct {
     /// Remove a timer from the server.
     pub fn removeTimer(self: *Client, name: []const u8) !void {
         const req = protocol.RemoveTimerRequest{ .name = name };
-        const body = try protocol.encodeBody(self.allocator, req);
-        defer self.allocator.free(body);
-        try self.send(.remove_timer, body);
+        try self.sendRequest(.remove_timer, req, NoMembers{});
 
         const frame = (try protocol.readFrame(self.allocator, self.fd())) orelse
             return error.ConnectionClosed;
@@ -683,7 +754,7 @@ pub const Client = struct {
 
     /// List all timers on the server.
     pub fn listTimers(self: *Client) !ListTimersResult {
-        try self.send(.list_timers, "{}");
+        try self.sendRequest(.list_timers, NoMembers{}, NoMembers{});
 
         const frame = (try protocol.readFrame(self.allocator, self.fd())) orelse
             return error.ConnectionClosed;
@@ -728,7 +799,7 @@ pub const Client = struct {
 
     /// List running hook processes.
     pub fn hookPs(self: *Client) !HookPsResult {
-        try self.send(.hook_ps, "{}");
+        try self.sendRequest(.hook_ps, NoMembers{}, NoMembers{});
 
         const frame = (try protocol.readFrame(self.allocator, self.fd())) orelse
             return error.ConnectionClosed;
@@ -764,9 +835,7 @@ pub const Client = struct {
     /// Get log output for a hook by ID (most recent execution).
     pub fn hookLogs(self: *Client, hook_id: u64) !HookLogsResult {
         const req = protocol.HookLogsRequest{ .hook_id = hook_id };
-        const body = try protocol.encodeBody(self.allocator, req);
-        defer self.allocator.free(body);
-        try self.send(.hook_logs, body);
+        try self.sendRequest(.hook_logs, req, NoMembers{});
 
         const frame = (try protocol.readFrame(self.allocator, self.fd())) orelse
             return error.ConnectionClosed;
@@ -790,7 +859,7 @@ pub const Client = struct {
     /// `source = .server` and `lock_held = true` (true by construction: a
     /// server answered over the wire). Caller owns the result — call `deinit`.
     pub fn status(self: *Client) !StatusResult {
-        try self.send(.status, "{}");
+        try self.sendRequest(.status, NoMembers{}, NoMembers{});
 
         const frame = (try protocol.readFrame(self.allocator, self.fd())) orelse
             return error.ConnectionClosed;
@@ -862,9 +931,7 @@ pub const Client = struct {
     /// Get info about a specific timer.
     pub fn timerInfo(self: *Client, name: []const u8) !TimerInfo {
         const req = protocol.TimerInfoRequest{ .name = name };
-        const body = try protocol.encodeBody(self.allocator, req);
-        defer self.allocator.free(body);
-        try self.send(.timer_info, body);
+        try self.sendRequest(.timer_info, req, NoMembers{});
 
         const frame = (try protocol.readFrame(self.allocator, self.fd())) orelse
             return error.ConnectionClosed;
@@ -890,6 +957,53 @@ pub const Client = struct {
     }
 };
 
+/// No members: the body of a request that has none (std.json writes `{}`
+/// for it, where the literal `.{}` is a tuple and would be written `[]`), and
+/// the members of a call that adds none.
+const NoMembers = struct {};
+
+/// The field names of a members (or request) struct, as a static slice.
+///
+/// Through `std.meta.fieldNames` rather than `@typeInfo(T).@"struct".fields`:
+/// the type-info layout differs between Zig snapshots (0.18-dev has
+/// `field_names` where the pinned one has `fields`), and Reverie builds this
+/// file at 0.18-dev. `is_tuple` is the same in both.
+fn memberNames(comptime T: type) []const []const u8 {
+    return comptime blk: {
+        switch (@typeInfo(T)) {
+            .@"struct" => |info| if (info.is_tuple)
+                @compileError("request members are a struct with named fields, not a tuple"),
+            else => @compileError("request members are a struct, not " ++ @typeName(T)),
+        }
+        const fields = std.meta.fieldNames(T);
+        var names: [fields.len][]const u8 = undefined;
+        for (fields, 0..) |name, i| names[i] = name;
+        const final = names;
+        break :blk &final;
+    };
+}
+
+/// `object` and each of `extras` are JSON objects as std.json writes a
+/// struct — `{`, members, `}`, minified, so `{}` when empty. Returns
+/// `object` with each extra's members appended before its closing brace.
+fn appendMembers(allocator: Allocator, object: []const u8, extras: []const []const u8) ![]u8 {
+    std.debug.assert(object.len >= 2 and object[0] == '{' and object[object.len - 1] == '}');
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.appendSlice(allocator, object[0 .. object.len - 1]);
+    var empty = object.len == 2;
+    for (extras) |extra| {
+        std.debug.assert(extra.len >= 2 and extra[0] == '{' and extra[extra.len - 1] == '}');
+        const inner = extra[1 .. extra.len - 1];
+        if (inner.len == 0) continue;
+        if (!empty) try out.append(allocator, ',');
+        try out.appendSlice(allocator, inner);
+        empty = false;
+    }
+    try out.append(allocator, '}');
+    return out.toOwnedSlice(allocator);
+}
+
 test "Client struct compiles" {
     _ = Client;
     _ = FetchResult;
@@ -913,6 +1027,11 @@ const TestPeer = struct {
         var fds: [2]std.os.linux.fd_t = undefined;
         const rc = std.os.linux.socketpair(std.os.linux.AF.UNIX, std.os.linux.SOCK.STREAM | std.os.linux.SOCK.CLOEXEC, 0, &fds);
         if (std.os.linux.errno(rc) != .SUCCESS) return error.SocketPairFailed;
+        // A client that waits for a reply the script never queued — a
+        // regression that writes what it should have refused — fails with
+        // ConnectionClosed in seconds instead of hanging the suite.
+        const bound: std.posix.timeval = .{ .sec = 5, .usec = 0 };
+        try std.posix.setsockopt(fds[0], std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&bound));
         return .{
             // A struct literal over a stream the caller connected, as an
             // embedder builds one over a unix socket. The address is never
@@ -1103,4 +1222,132 @@ test "Client.request: a failed write and a lost reply wear the same tags as publ
         p.close();
         try testing.expectError(error.RequestNotSent, p.client.request(op, "{}"));
     }
+}
+
+// ── Members a caller adds (air/v0.1/client-request-members.org) ────────────
+
+test "Client: request members ride every request the client encodes, until cleared" {
+    var p = try TestPeer.open();
+    defer p.client.deinit();
+    defer p.close();
+
+    try p.client.setRequestMembers(.{ .cred = @as([]const u8, "c-1") });
+
+    try p.queue(.publish_ok, "{\"offset\":1}");
+    _ = try p.client.publish("t", null, "v");
+    try p.queue(.fetch_ok, "{\"events\":[]}");
+    var fetched = try p.client.fetch("t", 0, 10);
+    fetched.deinit();
+    try p.queue(.create_topic_ok, "{}");
+    try p.client.createTopic("t2");
+    try p.queue(.list_topics_ok, "{\"topics\":[]}");
+    const topics = try p.client.listTopics();
+    testing.allocator.free(topics);
+
+    // Beside each request's own members, in std.json's order, then the
+    // client's: the bodies are exact, so nothing else moved.
+    const expected = [_][]const u8{
+        "{\"topic\":\"t\",\"key\":null,\"value\":\"v\",\"cred\":\"c-1\"}",
+        "{\"topic\":\"t\",\"pattern\":null,\"offset\":0,\"after_offset\":null,\"max_count\":10,\"block_ms\":0,\"cred\":\"c-1\"}",
+        "{\"topic\":\"t2\",\"cred\":\"c-1\"}",
+        "{\"cred\":\"c-1\"}",
+    };
+    for (expected) |body| {
+        const req = try p.received();
+        defer testing.allocator.free(req.body);
+        try testing.expectEqualStrings(body, req.body);
+    }
+
+    // Cleared, a request is byte for byte what it was before any were set.
+    p.client.clearRequestMembers();
+    try p.queue(.publish_ok, "{\"offset\":2}");
+    _ = try p.client.publish("t", null, "v");
+    try p.queue(.list_topics_ok, "{\"topics\":[]}");
+    testing.allocator.free(try p.client.listTopics());
+    const plain = try p.received();
+    defer testing.allocator.free(plain.body);
+    try testing.expectEqualStrings("{\"topic\":\"t\",\"key\":null,\"value\":\"v\"}", plain.body);
+    const plain_list = try p.received();
+    defer testing.allocator.free(plain_list.body);
+    try testing.expectEqualStrings("{}", plain_list.body);
+}
+
+test "Client: setRequestMembers copies, and replaces what it set before" {
+    var p = try TestPeer.open();
+    defer p.client.deinit();
+    defer p.close();
+
+    // The caller's buffer is gone by the time the request is encoded.
+    const token = try testing.allocator.dupe(u8, "c-old");
+    try p.client.setRequestMembers(.{ .cred = token });
+    testing.allocator.free(token);
+    try p.client.setRequestMembers(.{ .cred = @as([]const u8, "c-new") });
+
+    try p.queue(.list_topics_ok, "{\"topics\":[]}");
+    testing.allocator.free(try p.client.listTopics());
+    const req = try p.received();
+    defer testing.allocator.free(req.body);
+    try testing.expectEqualStrings("{\"cred\":\"c-new\"}", req.body);
+}
+
+test "Client.publishWith: its members and the client's ride one publish, and only that one" {
+    var p = try TestPeer.open();
+    defer p.client.deinit();
+    defer p.close();
+
+    try p.client.setRequestMembers(.{ .cred = @as([]const u8, "c") });
+    try p.queue(.publish_ok, "{\"offset\":5}");
+    try testing.expectEqual(@as(u64, 5), try p.client.publishWith("t", "k", "v", .{
+        .ext_enqueue = true,
+        .hints = .{ .after = @as(u32, 3) },
+    }));
+    try p.queue(.publish_ok, "{\"offset\":6}");
+    _ = try p.client.publish("t", "k", "v");
+
+    const with = try p.received();
+    defer testing.allocator.free(with.body);
+    try testing.expectEqualStrings("{\"topic\":\"t\",\"key\":\"k\",\"value\":\"v\",\"ext_enqueue\":true,\"hints\":{\"after\":3},\"cred\":\"c\"}", with.body);
+    const without = try p.received();
+    defer testing.allocator.free(without.body);
+    try testing.expectEqualStrings("{\"topic\":\"t\",\"key\":\"k\",\"value\":\"v\",\"cred\":\"c\"}", without.body);
+}
+
+test "Client: a member that names a request's own field is refused unwritten" {
+    var p = try TestPeer.open();
+    defer p.client.deinit();
+    defer p.close();
+
+    // A client member named like a field of publish and of fetch: neither
+    // is written, so neither can be redirected by it.
+    try p.client.setRequestMembers(.{ .topic = @as([]const u8, "elsewhere") });
+    try testing.expectError(error.MemberConflict, p.client.publish("t", null, "v"));
+    try testing.expectError(error.MemberConflict, p.client.fetch("t", 0, 1));
+    try testing.expect(p.nothingReceived());
+    try testing.expect(p.client.lastError() == null);
+
+    // A request without that field carries it: the conflict is per request.
+    try p.queue(.list_topics_ok, "{\"topics\":[]}");
+    testing.allocator.free(try p.client.listTopics());
+    const listed = try p.received();
+    defer testing.allocator.free(listed.body);
+    try testing.expectEqualStrings("{\"topic\":\"elsewhere\"}", listed.body);
+
+    // A publishWith member the client's members also name.
+    try p.client.setRequestMembers(.{ .cred = @as([]const u8, "c") });
+    try testing.expectError(error.MemberConflict, p.client.publishWith("t", null, "v", .{ .cred = @as([]const u8, "other") }));
+    try testing.expect(p.nothingReceived());
+}
+
+test "Client: request members are not added to a body given to request" {
+    var p = try TestPeer.open();
+    defer p.client.deinit();
+    defer p.close();
+
+    try p.client.setRequestMembers(.{ .cred = @as([]const u8, "c") });
+    try p.queue(@enumFromInt(protocol.embedder_response_first), "{}");
+    const reply = try p.client.request(@enumFromInt(protocol.embedder_request_first), "{\"x\":1}");
+    reply.deinit();
+    const req = try p.received();
+    defer testing.allocator.free(req.body);
+    try testing.expectEqualStrings("{\"x\":1}", req.body);
 }

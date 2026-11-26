@@ -2926,3 +2926,36 @@ test "integration: a stock server answers a reserved opcode 400 and keeps the co
     defer parsed.deinit();
     try testing.expectEqual(first + 1, parsed.value.offset);
 }
+
+// ── Members a caller adds (air/v0.1/client-request-members.org) ────────────
+
+test "integration: a stock server ignores request members and appends topic, key and value alone" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var tm = try TopicManager.init(allocator, io, tmp.dir, .{ .sync_on_append = false });
+    defer tm.deinit();
+
+    var ts = try TestServer.start(&tm);
+    defer ts.stop();
+
+    var client = try ever.client.Client.connect(allocator, io, "127.0.0.1", ts.port);
+    defer client.deinit();
+    try client.setRequestMembers(.{ .cred = @as([]const u8, "rva_test") });
+
+    // Every request below carries the member; the server models none of it.
+    try client.createTopic("members.t");
+    const offset = try client.publishWith("members.t", "k", "{\"n\":1}", .{
+        .ext_enqueue = true,
+        .hints = .{ .after = @as(u32, 3) },
+    });
+    var result = try client.fetch("members.t", 0, 10);
+    defer result.deinit();
+    try testing.expectEqual(@as(usize, 1), result.events.len);
+    try testing.expectEqual(offset, result.events[0].offset);
+    try testing.expectEqualStrings("k", result.events[0].key.?);
+    try testing.expectEqualStrings("{\"n\":1}", result.events[0].value);
+
+    var st = try client.status();
+    defer st.deinit();
+    try testing.expectEqual(@as(u64, 1), st.status.total_events);
+}
