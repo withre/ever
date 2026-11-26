@@ -2746,10 +2746,11 @@ test "integration: the signal path still stops the server" {
 //
 // `ever.client.Client` is library API: a server error_response must reach
 // the caller as a code-mapped error tag with both wire fields recoverable
-// via `lastError()`, connection loss must always be `error.ConnectionClosed`
-// whichever syscall noticed first, and nothing is ever printed. The
-// no-printing half is enforced by main.zig's stderr allow-list test, which
-// pins client.zig at zero `std.debug.print` sites.
+// via `lastError()`, a lost connection must say which phase of the request
+// it cost — `RequestNotSent` for the write, `ConnectionClosed` for the
+// reply (air/v0.1/client-request-not-sent.org) — and nothing is ever
+// printed. The no-printing half is enforced by main.zig's stderr allow-list
+// test, which pins client.zig at zero `std.debug.print` sites.
 
 test "integration: a server error reaches the caller with code and message intact" {
     var tmp = testing.tmpDir(.{ .iterate = true });
@@ -2807,7 +2808,7 @@ const RawPeer = struct {
     }
 };
 
-test "integration: connection loss is one tag on the read and the write side" {
+test "integration: a lost reply is ConnectionClosed and a failed write is RequestNotSent" {
     // The write-side half sends to a peer it already saw die; EPIPE raises
     // SIGPIPE, which would take down the binary instead of returning the
     // error under test.
@@ -2828,14 +2829,16 @@ test "integration: connection loss is one tag on the read and the write side" {
     const conn = try peer.server.accept(io);
     conn.close(io);
 
-    // Read side: the request lands in a kernel buffer; the reply is EOF.
+    // Read side: the request lands in a kernel buffer, so as far as the
+    // client can tell it was delivered; the reply is EOF. Not confirmed.
     try testing.expectError(error.ConnectionClosed, client.publish("t", null, "x"));
 
     // Write side: the first request drew a reset, so this one dies inside
-    // write() with EPIPE — same condition, and it must wear the same name,
-    // not BrokenPipe.
+    // write() with EPIPE. The peer never got this frame whole, so the tag
+    // must say not sent — the one thing a caller deciding to retry needs,
+    // and the thing the read side's tag cannot promise.
     _ = std.os.linux.nanosleep(&.{ .sec = 0, .nsec = 50_000_000 }, null);
-    try testing.expectError(error.ConnectionClosed, client.publish("t", null, "x"));
+    try testing.expectError(error.RequestNotSent, client.publish("t", null, "x"));
 }
 
 /// Serves exactly one connection: swallows the request frame, answers with

@@ -61,6 +61,16 @@ fn serverError(ctx: *const cli.Context, client: *const ever.client.Client) noret
     exitFlushed(ctx, 1);
 }
 
+/// A request whose frame would exceed the protocol's bound is refused by the
+/// library before a byte is written (air/v0.1/client-request-not-sent.org),
+/// so the CLI can say exactly that rather than report a lost connection.
+fn requestTooLarge(ctx: *const cli.Context) noreturn {
+    var limit_buf: [32]u8 = undefined;
+    fatal(ctx, "error: the request exceeds the {s} maximum message size; nothing was sent\n", .{
+        formatMegabytes(&limit_buf, ever.protocol.MAX_MESSAGE_SIZE),
+    });
+}
+
 /// Connect to the store, printing a clean error and exiting on failure.
 fn connectToStore(allocator: std.mem.Allocator, ctx: *const cli.Context, addr: []const u8, port: u16) ever.client.Client {
     return ever.client.Client.connect(allocator, ctx.io, addr, port) catch {
@@ -242,7 +252,8 @@ fn handlePub(allocator: std.mem.Allocator, ctx: *cli.Context) !void {
     defer c.deinit();
     const offset = c.publish(topic, null, data) catch |err| switch (err) {
         error.ServerError, error.BadRequest, error.NotFound, error.Conflict, error.TooLarge, error.Internal => serverError(ctx, &c),
-        error.ConnectionClosed => fatal(ctx, "error: connection to the store was lost\n", .{}),
+        error.ConnectionClosed, error.RequestNotSent => fatal(ctx, "error: connection to the store was lost\n", .{}),
+        error.RequestTooLarge => requestTooLarge(ctx),
         else => return err,
     };
     diag(ctx, "Published to {s} at offset {d}\n", .{ topic, offset });
@@ -290,7 +301,8 @@ fn handleSub(allocator: std.mem.Allocator, ctx: *cli.Context) !void {
         var sink: StdoutSink = .{ .allocator = allocator, .ctx = ctx, .mode = mode, .topic_name = topic_name };
         followLoop(&client, &sink, topic_name, is_pattern, from_offset, after_offset, max_count) catch |err| switch (err) {
             error.ServerError, error.BadRequest, error.NotFound, error.Conflict, error.TooLarge, error.Internal => serverError(ctx, &client),
-            error.ConnectionClosed => fatal(ctx, "error: connection to the store was lost\n", .{}),
+            error.ConnectionClosed, error.RequestNotSent => fatal(ctx, "error: connection to the store was lost\n", .{}),
+            error.RequestTooLarge => requestTooLarge(ctx),
             else => return err,
         };
     } else {
@@ -304,7 +316,8 @@ fn handleSub(allocator: std.mem.Allocator, ctx: *cli.Context) !void {
             )
         else if (is_pattern) client.fetchPattern(topic_name, from_offset, max_count) else client.fetch(topic_name, from_offset, max_count)) catch |err| switch (err) {
             error.ServerError, error.BadRequest, error.NotFound, error.Conflict, error.TooLarge, error.Internal => serverError(ctx, &client),
-            error.ConnectionClosed => fatal(ctx, "error: connection to the store was lost\n", .{}),
+            error.ConnectionClosed, error.RequestNotSent => fatal(ctx, "error: connection to the store was lost\n", .{}),
+            error.RequestTooLarge => requestTooLarge(ctx),
             else => return err,
         };
         defer result.deinit();
@@ -557,7 +570,8 @@ fn handleOn(allocator: std.mem.Allocator, ctx: *cli.Context) !void {
     else
         client.fetchBlocking(pattern, null, 0, 1_000_000, 0)) catch |err| switch (err) {
         error.ServerError, error.BadRequest, error.NotFound, error.Conflict, error.TooLarge, error.Internal => serverError(ctx, &client),
-        error.ConnectionClosed => fatal(ctx, "error: connection to the store was lost\n", .{}),
+        error.ConnectionClosed, error.RequestNotSent => fatal(ctx, "error: connection to the store was lost\n", .{}),
+        error.RequestTooLarge => requestTooLarge(ctx),
         else => return err,
     };
     const next_offset: u64 = probe.events.len;
@@ -580,7 +594,8 @@ fn handleOn(allocator: std.mem.Allocator, ctx: *cli.Context) !void {
         else
             client.fetchBlocking(pattern, null, offset, 100, 5000)) catch |err| switch (err) {
             error.ServerError, error.BadRequest, error.NotFound, error.Conflict, error.TooLarge, error.Internal => serverError(ctx, &client),
-            error.ConnectionClosed => fatal(ctx, "error: connection to the store was lost\n", .{}),
+            error.ConnectionClosed, error.RequestNotSent => fatal(ctx, "error: connection to the store was lost\n", .{}),
+            error.RequestTooLarge => requestTooLarge(ctx),
             else => return err,
         };
         defer result.deinit();
@@ -690,7 +705,8 @@ fn handleTopicCreate(allocator: std.mem.Allocator, ctx: *cli.Context) !void {
     defer c.deinit();
     c.createTopic(name) catch |err| switch (err) {
         error.ServerError, error.BadRequest, error.NotFound, error.Conflict, error.TooLarge, error.Internal => serverError(ctx, &c),
-        error.ConnectionClosed => fatal(ctx, "error: connection to the store was lost\n", .{}),
+        error.ConnectionClosed, error.RequestNotSent => fatal(ctx, "error: connection to the store was lost\n", .{}),
+        error.RequestTooLarge => requestTooLarge(ctx),
         else => return err,
     };
     diag(ctx, "Created topic: {s}\n", .{name});
@@ -702,7 +718,8 @@ fn handleTopicList(allocator: std.mem.Allocator, ctx: *cli.Context) !void {
     defer c.deinit();
     const topics = c.listTopics() catch |err| switch (err) {
         error.ServerError, error.BadRequest, error.NotFound, error.Conflict, error.TooLarge, error.Internal => serverError(ctx, &c),
-        error.ConnectionClosed => fatal(ctx, "error: connection to the store was lost\n", .{}),
+        error.ConnectionClosed, error.RequestNotSent => fatal(ctx, "error: connection to the store was lost\n", .{}),
+        error.RequestTooLarge => requestTooLarge(ctx),
         else => return err,
     };
     defer {
@@ -724,7 +741,8 @@ fn handleTopicDelete(allocator: std.mem.Allocator, ctx: *cli.Context) !void {
     defer c.deinit();
     c.deleteTopic(name) catch |err| switch (err) {
         error.ServerError, error.BadRequest, error.NotFound, error.Conflict, error.TooLarge, error.Internal => serverError(ctx, &c),
-        error.ConnectionClosed => fatal(ctx, "error: connection to the store was lost\n", .{}),
+        error.ConnectionClosed, error.RequestNotSent => fatal(ctx, "error: connection to the store was lost\n", .{}),
+        error.RequestTooLarge => requestTooLarge(ctx),
         else => return err,
     };
     diag(ctx, "Deleted topic: {s}\n", .{name});
@@ -792,13 +810,15 @@ fn handleHookAdd(allocator: std.mem.Allocator, ctx: *cli.Context) !void {
     const id = if (create_topic)
         c.registerHookCreateTopic(pattern, cmd_str.items, cwd, once, null, name) catch |err| switch (err) {
             error.ServerError, error.BadRequest, error.NotFound, error.Conflict, error.TooLarge, error.Internal => serverError(ctx, &c),
-            error.ConnectionClosed => fatal(ctx, "error: connection to the store was lost\n", .{}),
+            error.ConnectionClosed, error.RequestNotSent => fatal(ctx, "error: connection to the store was lost\n", .{}),
+            error.RequestTooLarge => requestTooLarge(ctx),
             else => return err,
         }
     else
         c.registerHookFullNamedCursor(pattern, cmd_str.items, cwd, once, null, name, start_cursor) catch |err| switch (err) {
             error.ServerError, error.BadRequest, error.NotFound, error.Conflict, error.TooLarge, error.Internal => serverError(ctx, &c),
-            error.ConnectionClosed => fatal(ctx, "error: connection to the store was lost\n", .{}),
+            error.ConnectionClosed, error.RequestNotSent => fatal(ctx, "error: connection to the store was lost\n", .{}),
+            error.RequestTooLarge => requestTooLarge(ctx),
             else => return err,
         };
 
@@ -829,7 +849,8 @@ fn handleHookList(allocator: std.mem.Allocator, ctx: *cli.Context) !void {
     defer c.deinit();
     var result = c.listHooks() catch |err| switch (err) {
         error.ServerError, error.BadRequest, error.NotFound, error.Conflict, error.TooLarge, error.Internal => serverError(ctx, &c),
-        error.ConnectionClosed => fatal(ctx, "error: connection to the store was lost\n", .{}),
+        error.ConnectionClosed, error.RequestNotSent => fatal(ctx, "error: connection to the store was lost\n", .{}),
+        error.RequestTooLarge => requestTooLarge(ctx),
         else => return err,
     };
     defer result.deinit();
@@ -890,7 +911,8 @@ fn handleHookPs(allocator: std.mem.Allocator, ctx: *cli.Context) !void {
     defer c.deinit();
     var result = c.hookPs() catch |err| switch (err) {
         error.ServerError, error.BadRequest, error.NotFound, error.Conflict, error.TooLarge, error.Internal => serverError(ctx, &c),
-        error.ConnectionClosed => fatal(ctx, "error: connection to the store was lost\n", .{}),
+        error.ConnectionClosed, error.RequestNotSent => fatal(ctx, "error: connection to the store was lost\n", .{}),
+        error.RequestTooLarge => requestTooLarge(ctx),
         else => return err,
     };
     defer result.deinit();
@@ -947,7 +969,8 @@ fn resolveHookId(
     defer c.deinit();
     var result = c.listHooks() catch |err| switch (err) {
         error.ServerError, error.BadRequest, error.NotFound, error.Conflict, error.TooLarge, error.Internal => serverError(ctx, &c),
-        error.ConnectionClosed => fatal(ctx, "error: connection to the store was lost\n", .{}),
+        error.ConnectionClosed, error.RequestNotSent => fatal(ctx, "error: connection to the store was lost\n", .{}),
+        error.RequestTooLarge => requestTooLarge(ctx),
         else => return err,
     };
     defer result.deinit();
@@ -1137,7 +1160,8 @@ fn handleHookLogs(allocator: std.mem.Allocator, ctx: *cli.Context) !void {
     defer c.deinit();
     var result = c.hookLogs(resolved.id) catch |err| switch (err) {
         error.ServerError, error.BadRequest, error.NotFound, error.Conflict, error.TooLarge, error.Internal => serverError(ctx, &c),
-        error.ConnectionClosed => fatal(ctx, "error: connection to the store was lost\n", .{}),
+        error.ConnectionClosed, error.RequestNotSent => fatal(ctx, "error: connection to the store was lost\n", .{}),
+        error.RequestTooLarge => requestTooLarge(ctx),
         else => return err,
     };
     defer result.deinit();
@@ -1186,7 +1210,8 @@ fn handleHookRm(allocator: std.mem.Allocator, ctx: *cli.Context) !void {
     defer c.deinit();
     c.removeHook(resolved.id) catch |err| switch (err) {
         error.ServerError, error.BadRequest, error.NotFound, error.Conflict, error.TooLarge, error.Internal => serverError(ctx, &c),
-        error.ConnectionClosed => fatal(ctx, "error: connection to the store was lost\n", .{}),
+        error.ConnectionClosed, error.RequestNotSent => fatal(ctx, "error: connection to the store was lost\n", .{}),
+        error.RequestTooLarge => requestTooLarge(ctx),
         else => return err,
     };
 
@@ -1279,7 +1304,8 @@ fn handleTimerAdd(allocator: std.mem.Allocator, ctx: *cli.Context) !void {
 
     c.addTimer(actual_name, schedule_type, schedule_value, topic, actual_payload, if (has_in) false else persistent) catch |err| switch (err) {
         error.ServerError, error.BadRequest, error.NotFound, error.Conflict, error.TooLarge, error.Internal => serverError(ctx, &c),
-        error.ConnectionClosed => fatal(ctx, "error: connection to the store was lost\n", .{}),
+        error.ConnectionClosed, error.RequestNotSent => fatal(ctx, "error: connection to the store was lost\n", .{}),
+        error.RequestTooLarge => requestTooLarge(ctx),
         else => return err,
     };
 
@@ -1296,7 +1322,8 @@ fn handleTimerList(allocator: std.mem.Allocator, ctx: *cli.Context) !void {
     defer c.deinit();
     var result = c.listTimers() catch |err| switch (err) {
         error.ServerError, error.BadRequest, error.NotFound, error.Conflict, error.TooLarge, error.Internal => serverError(ctx, &c),
-        error.ConnectionClosed => fatal(ctx, "error: connection to the store was lost\n", .{}),
+        error.ConnectionClosed, error.RequestNotSent => fatal(ctx, "error: connection to the store was lost\n", .{}),
+        error.RequestTooLarge => requestTooLarge(ctx),
         else => return err,
     };
     defer result.deinit();
@@ -1328,7 +1355,8 @@ fn handleTimerRm(allocator: std.mem.Allocator, ctx: *cli.Context) !void {
     defer c.deinit();
     c.removeTimer(name) catch |err| switch (err) {
         error.ServerError, error.BadRequest, error.NotFound, error.Conflict, error.TooLarge, error.Internal => serverError(ctx, &c),
-        error.ConnectionClosed => fatal(ctx, "error: connection to the store was lost\n", .{}),
+        error.ConnectionClosed, error.RequestNotSent => fatal(ctx, "error: connection to the store was lost\n", .{}),
+        error.RequestTooLarge => requestTooLarge(ctx),
         else => return err,
     };
     diag(ctx, "Timer '{s}' removed.\n", .{name});
@@ -1346,7 +1374,8 @@ fn handleTimerInfo(allocator: std.mem.Allocator, ctx: *cli.Context) !void {
     defer c.deinit();
     const timer = c.timerInfo(name) catch |err| switch (err) {
         error.ServerError, error.BadRequest, error.NotFound, error.Conflict, error.TooLarge, error.Internal => serverError(ctx, &c),
-        error.ConnectionClosed => fatal(ctx, "error: connection to the store was lost\n", .{}),
+        error.ConnectionClosed, error.RequestNotSent => fatal(ctx, "error: connection to the store was lost\n", .{}),
+        error.RequestTooLarge => requestTooLarge(ctx),
         else => return err,
     };
     defer {
@@ -1450,7 +1479,8 @@ fn handleTimerNew(allocator: std.mem.Allocator, ctx: *cli.Context) !void {
     defer c.deinit();
     c.addTimer(name, schedule_type, sched_value, topic, payload, if (is_in) false else persistent) catch |err| switch (err) {
         error.ServerError, error.BadRequest, error.NotFound, error.Conflict, error.TooLarge, error.Internal => serverError(ctx, &c),
-        error.ConnectionClosed => fatal(ctx, "error: connection to the store was lost\n", .{}),
+        error.ConnectionClosed, error.RequestNotSent => fatal(ctx, "error: connection to the store was lost\n", .{}),
+        error.RequestTooLarge => requestTooLarge(ctx),
         else => return err,
     };
 
@@ -1503,7 +1533,8 @@ fn handleHookNew(allocator: std.mem.Allocator, ctx: *cli.Context) !void {
     defer c.deinit();
     const id = c.registerHookFull(pattern, cmd_input, cwd, once, null) catch |err| switch (err) {
         error.ServerError, error.BadRequest, error.NotFound, error.Conflict, error.TooLarge, error.Internal => serverError(ctx, &c),
-        error.ConnectionClosed => fatal(ctx, "error: connection to the store was lost\n", .{}),
+        error.ConnectionClosed, error.RequestNotSent => fatal(ctx, "error: connection to the store was lost\n", .{}),
+        error.RequestTooLarge => requestTooLarge(ctx),
         else => return err,
     };
 
@@ -1550,7 +1581,8 @@ fn handleStatus(allocator: std.mem.Allocator, ctx: *cli.Context) !void {
 
         var result = c.status() catch |err| switch (err) {
             error.ServerError, error.BadRequest, error.NotFound, error.Conflict, error.TooLarge, error.Internal => serverError(ctx, &c),
-            error.ConnectionClosed => fatal(ctx, "error: connection to the store was lost\n", .{}),
+            error.ConnectionClosed, error.RequestNotSent => fatal(ctx, "error: connection to the store was lost\n", .{}),
+            error.RequestTooLarge => requestTooLarge(ctx),
             else => return err,
         };
         defer result.deinit();
@@ -2173,7 +2205,10 @@ pub fn main(init: std.process.Init) !void {
                 std.debug.print("error: protocol version mismatch (is the server an Ever store?)\n", .{});
                 std.process.exit(1);
             },
-            error.BrokenPipe, error.ConnectionResetByPeer => {
+            // No Client call returns these two any more; RequestNotSent is
+            // what it returns for a write that failed. Kept as a net for any
+            // write that does not go through the Client.
+            error.BrokenPipe, error.ConnectionResetByPeer, error.RequestNotSent => {
                 std.debug.print("error: connection lost\n", .{});
                 std.process.exit(1);
             },

@@ -177,9 +177,18 @@ pub const ServerError = error{ BadRequest, NotFound, Conflict, TooLarge, Interna
 ///
 /// Library contract: no method writes to stdout or stderr. A server
 /// `error_response` surfaces as a `ServerError` tag with both wire fields
-/// recoverable via `lastError()`; loss of the connection — EOF or reset
-/// while reading the reply, EPIPE/ECONNRESET while writing the request —
-/// is always the one tag `error.ConnectionClosed`.
+/// recoverable via `lastError()`. A request that fails on the wire says
+/// which phase it failed in, because that decides whether the server may
+/// have acted on it:
+/// - `error.RequestTooLarge`: the body exceeds the protocol's frame bound.
+///   Nothing was written; the connection is still usable.
+/// - `error.RequestNotSent`: writing the request failed. The server never
+///   received the whole frame and cannot have acted on it.
+/// - `error.ConnectionClosed`: the request was written and the reply was
+///   lost — end of stream, a reset or a receive timeout. The server may
+///   have acted on it.
+/// After either of the last two the connection is gone; `deinit` it.
+/// (air/v0.1/client-request-not-sent.org)
 pub const Client = struct {
     allocator: Allocator,
     io: Io,
@@ -202,16 +211,24 @@ pub const Client = struct {
         }
     }
 
-    /// Write a request frame, folding the write side's names for "peer
-    /// gone" (EPIPE, ECONNRESET) into the read side's
-    /// `error.ConnectionClosed` — one condition, one tag. Doubles as the
-    /// start of a request: clears the previously retained server error.
+    /// Write a request frame. Doubles as the start of a request: clears the
+    /// previously retained server error.
+    ///
+    /// Every failure of the write is `error.RequestNotSent`, whatever the
+    /// errno — EPIPE, ECONNRESET, a send timeout's EAGAIN or anything else.
+    /// The guarantee does not depend on the cause: `writev` either accepts
+    /// bytes or fails having accepted none, and `writeFrame` succeeds only
+    /// once the frame's last byte is accepted, so a failed write is a frame
+    /// the server never received whole, and a server acts on nothing less.
+    /// This is not the read side's `ConnectionClosed`, which follows a write
+    /// that succeeded, and so a request that may have been processed.
     fn send(self: *Client, msg_type: protocol.MessageType, body: []const u8) !void {
         self.clearLastError();
-        protocol.writeFrame(self.fd(), msg_type, body) catch |err| switch (err) {
-            error.BrokenPipe, error.ConnectionResetByPeer => return error.ConnectionClosed,
-            else => |e| return e,
-        };
+        // The server refuses a frame over the bound by ending the
+        // connection, unanswered: refusing it here keeps the connection and
+        // says what happened instead of racing a reset.
+        if (body.len > protocol.MAX_MESSAGE_SIZE) return error.RequestTooLarge;
+        protocol.writeFrame(self.fd(), msg_type, body) catch return error.RequestNotSent;
     }
 
     /// Parse an error_response frame body, retain `{code, message}` for
@@ -837,4 +854,134 @@ test "Client struct compiles" {
     _ = Client;
     _ = FetchResult;
     _ = Event;
+}
+
+// ── A scripted server ──────────────────────────────────────────────────────────
+//
+// A `Client` over one end of a unix `socketpair`, the test holding the other
+// end. The client's reads find whatever the test queued on the peer before
+// the request, so an exchange is scripted on one thread: queue the reply,
+// make the call, then read the request the client wrote.
+
+const testing = std.testing;
+
+const TestPeer = struct {
+    client: Client,
+    fd: std.posix.fd_t,
+
+    fn open() !TestPeer {
+        var fds: [2]std.os.linux.fd_t = undefined;
+        const rc = std.os.linux.socketpair(std.os.linux.AF.UNIX, std.os.linux.SOCK.STREAM | std.os.linux.SOCK.CLOEXEC, 0, &fds);
+        if (std.os.linux.errno(rc) != .SUCCESS) return error.SocketPairFailed;
+        return .{
+            // A struct literal over a stream the caller connected, as an
+            // embedder builds one over a unix socket. The address is never
+            // read: a Client uses only the handle.
+            .client = .{
+                .allocator = testing.allocator,
+                .io = testing.io,
+                .stream = .{ .socket = .{ .handle = fds[0], .address = undefined } },
+            },
+            .fd = fds[1],
+        };
+    }
+
+    /// Close the peer's end, if the test has not already.
+    fn close(self: *TestPeer) void {
+        if (self.fd >= 0) _ = std.os.linux.close(self.fd);
+        self.fd = -1;
+    }
+
+    /// Queue a reply for the client's next read.
+    fn queue(self: *TestPeer, msg_type: protocol.MessageType, body: []const u8) !void {
+        try protocol.writeFrame(self.fd, msg_type, body);
+    }
+
+    /// Read the next request the client wrote. Caller frees `body`.
+    fn received(self: *TestPeer) !protocol.Frame {
+        return (try protocol.readFrame(testing.allocator, self.fd)) orelse error.TestUnexpectedResult;
+    }
+
+    /// True when nothing the client wrote is waiting to be read.
+    fn nothingReceived(self: *TestPeer) bool {
+        var byte: [1]u8 = undefined;
+        const rc = std.os.linux.recvfrom(self.fd, &byte, 1, std.os.linux.MSG.DONTWAIT, null, null);
+        return std.os.linux.errno(rc) == .AGAIN;
+    }
+};
+
+/// A write to a closed peer raises SIGPIPE, which would end the test binary
+/// instead of returning the error under test.
+fn ignoreSigpipe() void {
+    const ign = std.os.linux.Sigaction{
+        .handler = .{ .handler = std.os.linux.SIG.IGN },
+        .mask = std.os.linux.sigemptyset(),
+        .flags = 0,
+    };
+    _ = std.os.linux.sigaction(.PIPE, &ign, null);
+}
+
+// ── Which phase a request failed in (air/v0.1/client-request-not-sent.org) ──
+
+test "Client: a write to a gone peer is RequestNotSent" {
+    ignoreSigpipe();
+    var p = try TestPeer.open();
+    defer p.client.deinit();
+    p.close();
+
+    try testing.expectError(error.RequestNotSent, p.client.publish("t", null, "x"));
+    try testing.expect(p.client.lastError() == null);
+}
+
+test "Client: a reply lost after a whole write is ConnectionClosed" {
+    var p = try TestPeer.open();
+    defer p.client.deinit();
+    defer p.close();
+
+    // The peer stops talking but keeps reading: the request goes out whole,
+    // and the reply is end of stream.
+    if (std.os.linux.errno(std.os.linux.shutdown(p.fd, std.os.linux.SHUT.WR)) != .SUCCESS) return error.ShutdownFailed;
+    try testing.expectError(error.ConnectionClosed, p.client.publish("t", null, "x"));
+
+    // Which is why this tag cannot promise "not sent": the request arrived.
+    const req = try p.received();
+    defer testing.allocator.free(req.body);
+    try testing.expectEqual(protocol.MessageType.publish, req.msg_type);
+}
+
+test "Client: a request over the frame bound is refused unwritten, and the connection kept" {
+    var p = try TestPeer.open();
+    defer p.client.deinit();
+    defer p.close();
+
+    // A value the bound admits, in a body the bound does not: the JSON around
+    // it takes the body over.
+    const value = try testing.allocator.alloc(u8, protocol.MAX_MESSAGE_SIZE);
+    defer testing.allocator.free(value);
+    @memset(value, 'v');
+    try testing.expectError(error.RequestTooLarge, p.client.publish("t", null, value));
+    try testing.expect(p.nothingReceived());
+
+    // Nothing was written, so the connection still frames correctly.
+    try p.queue(.publish_ok, "{\"offset\":7}");
+    try testing.expectEqual(@as(u64, 7), try p.client.publish("t", null, "small"));
+    const req = try p.received();
+    defer testing.allocator.free(req.body);
+    try testing.expectEqualStrings("{\"topic\":\"t\",\"key\":null,\"value\":\"small\"}", req.body);
+}
+
+test "Client: a send timeout ends the write as RequestNotSent" {
+    var p = try TestPeer.open();
+    defer p.client.deinit();
+    defer p.close();
+
+    // The peer never reads. The request is larger than both socket buffers,
+    // so the write blocks; the timeout the caller set must end it.
+    const timeout: std.posix.timeval = .{ .sec = 0, .usec = 200_000 };
+    try std.posix.setsockopt(p.client.stream.socket.handle, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&timeout));
+    const value = try testing.allocator.alloc(u8, 4 * 1024 * 1024);
+    defer testing.allocator.free(value);
+    @memset(value, 'v');
+
+    try testing.expectError(error.RequestNotSent, p.client.publish("t", null, value));
 }
