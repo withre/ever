@@ -259,6 +259,13 @@ pub const Log = struct {
     /// The flock on `ever.lock`, held when `config.exclusive` is set;
     /// closing it (deinit) releases the lock.
     lock_file: ?File = null,
+    /// Set by `recover` when the last segment holds bytes past its last
+    /// whole record; the next append starts a new segment instead of
+    /// writing behind them. Never acted on at open: an opener that does not
+    /// append must not write, and a reader beside a live owner sees the
+    /// owner's record in flight exactly as it sees a torn one.
+    /// (air/v0.1/store-torn-tail.org)
+    rotate_before_append: bool = false,
 
     pub fn init(allocator: Allocator, io: Io, dir: Dir, config: Config) !Log {
         var log = Log{
@@ -375,7 +382,7 @@ pub const Log = struct {
         };
         const rec_size = event.recordSize();
 
-        if (self.segments.items.len == 0 or
+        if (self.segments.items.len == 0 or self.rotate_before_append or
             self.activeSegment().size + rec_size > self.config.max_segment_size)
         {
             // Group commit's file invariant: records above
@@ -395,6 +402,7 @@ pub const Log = struct {
                 self.sync_cond.broadcast(self.io);
             }
             try self.createSegment(offset);
+            self.rotate_before_append = false;
         }
 
         var buf: [4096]u8 = undefined;
@@ -674,9 +682,17 @@ pub const Log = struct {
         // nothing is ever written there: new records go to a new segment.
         // Not a truncation, which would also destroy whatever whole records
         // follow a header corrupted mid-file, where recovery stops the same
-        // way. (air/v0.1/store-torn-tail.org)
+        // way.
+        //
+        // And not now: the first append makes that segment. Recovery runs
+        // for every opener, and an opener beside a live owner sees the
+        // owner's record in flight as a torn tail; a segment created here
+        // would be a reader's write into a store it does not own, based at
+        // an offset inside the owner's active segment, and at the owner's
+        // next restart every record past that offset would be looked up in
+        // the reader's empty file. (air/v0.1/store-torn-tail.org)
         if (self.segments.items.len > 0 and last_whole_end < self.activeSegment().size)
-            try self.createSegment(self.next_offset);
+            self.rotate_before_append = true;
     }
 
     /// Index the whole records of `seg`, from its start to the first record
@@ -1341,6 +1357,45 @@ test "Log: a record appended after a torn tail survives the next restart" {
 test "Log: a tail torn inside a header recovers the same way" {
     // The third record is 26 + 1 + 17 = 44 bytes; leave 10 of its header.
     try expectTornTailRecovers(34);
+}
+
+test "Log: an open over a torn tail writes nothing; the first append starts the new segment" {
+    // Every opener recovers, and one beside a live owner sees the owner's
+    // record in flight as a torn tail: its open must not write. Measured
+    // on tmpfs before this change, a reader that caught the owner's second
+    // record mid-write created an empty segment based at offset 1 within a
+    // dozen opens, and the owner's next restart could not find offsets 1 to
+    // 3 behind it. (air/v0.1/store-torn-tail.org)
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tearThirdRecordForTest(tmp.dir, 8);
+    const torn_size = (try tmp.dir.statFile(io, "00000000000000000000.log", .{})).size;
+
+    for (0..2) |_| {
+        var reader = try Log.init(std.testing.allocator, io, tmp.dir, .{ .sync_on_append = false });
+        defer reader.deinit();
+        try std.testing.expectEqual(@as(u64, 2), reader.next_offset);
+        try std.testing.expectEqual(@as(usize, 1), reader.segments.items.len);
+    }
+    try std.testing.expectEqual(@as(usize, 1), try countSegmentFilesForTest(tmp.dir));
+    try std.testing.expectEqual(torn_size, (try tmp.dir.statFile(io, "00000000000000000000.log", .{})).size);
+
+    var writer = try Log.init(std.testing.allocator, io, tmp.dir, .{ .sync_on_append = false });
+    defer writer.deinit();
+    try std.testing.expectEqual(@as(u64, 2), try writer.append("t", null, "first-after"));
+    try std.testing.expectEqual(@as(usize, 2), try countSegmentFilesForTest(tmp.dir));
+    try std.testing.expectEqual(@as(u64, 3), try writer.append("t", null, "second-after"));
+    try std.testing.expectEqual(@as(usize, 2), try countSegmentFilesForTest(tmp.dir));
+}
+
+fn countSegmentFilesForTest(dir: Dir) !usize {
+    var count: usize = 0;
+    var it = dir.iterate();
+    while (try it.next(std.testing.io)) |entry| {
+        if (std.mem.endsWith(u8, entry.name, ".log")) count += 1;
+    }
+    return count;
 }
 
 test "Log: reopening a store that ends on a whole record creates no segment" {
