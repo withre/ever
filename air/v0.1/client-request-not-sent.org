@@ -1,0 +1,60 @@
+#+title: A Request the Client Never Sent Says So
+#+state: draft
+#+FILETAGS: :client:protocol:embedder:
+
+* Summary
+=Client.send= folds a failed write into =error.ConnectionClosed=, the tag a lost reply wears. To a caller deciding whether a request may be retried those are opposite answers: a write that failed means the server never received the whole frame and cannot have acted on it; a reply that never came means it may have. Split them by phase: every failure of the request's write is =error.RequestNotSent=, and loss of the connection while awaiting the reply stays =error.ConnectionClosed=. Two gaps on the same path close with it: a request over the protocol's frame bound is refused before a byte is written (=error.RequestTooLarge=, the connection still usable) rather than written and paid for with the connection; and =writevAll= stops retrying =EAGAIN=, so a send timeout set on the socket ends the write instead of being retried for ever.
+
+/Who is asking./ Reverie, as part (c) of its ask V (=reverie-reviews/ever-ask-V.org=, its /Widened again 2026-11-26/ section): an attached window classifies a failed request as /not sent/ or /not confirmed/, and the stock =Client= reports every failure as the second. The =EAGAIN= half is Reverie's E4 (=~/.local/state/ace-reverie/EVER-ISSUES.md=), which is what makes a timed-out write report at all. Checked against =main= =b7203ffff4f2=.
+
+* Motivation
+
+** What is there now
+- =Client.send= (=src/net/client.zig=) maps =error.BrokenPipe= and =error.ConnectionResetByPeer= from =protocol.writeFrame= onto =error.ConnectionClosed=, and every request method maps =readFrame= returning =null= onto the same tag. =integration.zig='s /connection loss is one tag on the read and the write side/ pins the fold.
+- The fold was deliberate. =client-as-library-citizen.org= asked for "loss of the connection — EOF or reset while reading the reply, EPIPE/ECONNRESET while writing the request — is *one* named error", on the reasoning that four names for one condition is a switch every consumer writes slightly wrong. That holds for the /cause/, which is the same — the peer is gone. It does not hold for the /request/, whose fate differs by phase, and the request's fate is what a caller acts on.
+- =writevAll= (=src/protocol/message.zig=) answers =EAGAIN= with =continue=. On a blocking socket =EAGAIN= is what =SO_SNDTIMEO= returns when it expires with nothing written, so the timeout the caller set is retried, each retry waiting the full timeout again, and a peer that stops reading holds the writer indefinitely. Reads already honour =SO_RCVTIMEO=: =readAll='s error makes =readFrame= return =null=.
+- Nothing bounds a request's size before it is written. A body over =MAX_MESSAGE_SIZE= goes out; the server's =readFrame= refuses the header with =error.MessageTooLarge= and the server ends the connection without a reply. The caller meets that as a reset during the write or as end of stream during the read — whichever the race gives it — for a request that is deterministically refused and that the server never acted on.
+
+** Why "not sent" is a guarantee and not a guess
+=writev= returns a count once bytes are in the socket's send buffer, and an error only when none of that call's bytes were accepted. =writeFrame= returns success only when its last call has accepted the frame's last byte. So an error from =writeFrame= means the peer never received a complete frame. A server acts only on a complete frame: =readFrame= returns =IncompleteHeader= or =IncompleteBody= for anything less, and the server ends the connection (=protocol-cut-frame.org=). Hence =RequestNotSent= means the server did not act on the request, whatever the errno was. The converse is not a guarantee: after a successful write, a lost reply may follow a request that was processed, so =ConnectionClosed= stays "not confirmed".
+
+That is why every write failure maps to the one tag, =error.Unexpected= included: the errno is lost already, and the guarantee does not depend on it.
+
+* Goals
+- A request whose write fails returns =error.RequestNotSent=, from every =Client= method.
+- A request whose reply is lost after a complete write returns =error.ConnectionClosed=, as today.
+- A request whose frame would exceed =MAX_MESSAGE_SIZE= returns =error.RequestTooLarge= before anything is written, and the connection stays usable.
+- =writeFrame= returns =error.WouldBlock= where =writev= reports =EAGAIN=, for every caller of the protocol module: a send timeout ends the write.
+- The CLI says what it said before for a lost connection, and says what the bound is for a request over it.
+
+* Non-Goals
+- A deadline on a whole frame. A peer that accepts a few bytes inside each timeout still keeps a writer going, as one that sends a byte inside each timeout keeps a reader (Reverie's E2 and E4's second half). That needs a deadline carried across the calls of one frame, on both sides, and is a separate change.
+- =MSG_NOSIGNAL=. The write still raises =SIGPIPE= where the process has not ignored it; Zig's start code ignores it for executables, and the tests that provoke =EPIPE= ignore it themselves.
+- Retry. The client reports; the caller decides.
+- Telling a caller which errors raised /before/ the write mean "not sent". Encoding a request can fail with =error.OutOfMemory=, which a later phase can raise too; a caller that wants the guarantee reads it from =RequestNotSent= and =RequestTooLarge= alone, and treats everything else as "not confirmed".
+
+* Proposal
+- =Client.send=: refuse a body over =protocol.MAX_MESSAGE_SIZE= with =error.RequestTooLarge=, then map every error from =writeFrame= onto =error.RequestNotSent=. Its doc comment states the two tags' guarantees and that the connection is not to be reused after =RequestNotSent= or =ConnectionClosed=.
+- =writevAll=: =EAGAIN= returns =error.WouldBlock=. =EINTR= still retries — an interrupted call accepted nothing.
+- The =Client= doc comment's library contract names the three tags.
+- =main.zig=: every arm that answers =ConnectionClosed= answers =RequestNotSent= with the same line, and =RequestTooLarge= with one naming the bound; the post-run catch's =BrokenPipe= / =ConnectionResetByPeer= arm, which no =Client= call reaches any more, gains =RequestNotSent= as its safety net.
+
+Why not the other shape the ask offers — the write as a call of its own (=writeRequest= / =readReply=): it gives the distinction to the one caller who restructures every request into two calls, and leaves every stock method, =publish= first, reporting "not confirmed" for a request it knows was not sent.
+
+* Design Details
+
+** Files expected to change
+- =src/net/client.zig= — =send=, the =Client= doc comment.
+- =src/protocol/message.zig= — =writevAll='s =EAGAIN= arm.
+- =src/main.zig= — the arms above.
+- =src/tests/integration.zig= — the test that pins the fold becomes the test that pins the split.
+
+** Testing
+- Over a TCP peer that accepts and hangs up: the first request's write lands in a buffer and its reply is end of stream, =ConnectionClosed=; the second request's write meets the reset, =RequestNotSent=. Against the unfixed tree the second is =ConnectionClosed=.
+- Over a =socketpair= whose far end is closed: =RequestNotSent= at once.
+- A request over the bound: =RequestTooLarge=, the peer receives no byte, and a following request on the same client is answered.
+- A =socketpair= whose far end never reads, the client's socket given a 200 ms =SO_SNDTIMEO=, and a request larger than the two buffers: =RequestNotSent= within a bound of seconds. Against the unfixed tree the write does not return, so the negative control runs under an outer timeout.
+- The CLI: =ever pub= of a payload whose request exceeds the bound prints the bound and exits 1.
+
+* History
+- 2026-11-26: Drafted from Reverie's ask V part (c), relayed by reverie-orch with its E2–E14 list. Every claim above re-read at =main= =b7203ffff4f2=.

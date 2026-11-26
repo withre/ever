@@ -1,0 +1,75 @@
+#+title: A Stock Client Sends a Request Whose Opcode the Server Defines
+#+state: draft
+#+FILETAGS: :client:protocol:embedder:
+
+* Summary
+=Client= can send only the opcodes Ever defines: every public method names its own =MessageType=, and the one function that writes a frame, =send=, is private. A server built on =ever.protocol= that defines a request of its own therefore cannot be spoken to through the stock client, and its clients re-implement the client's framing, error mapping and retained error to send one opcode. Add =Client.request(msg_type, body)=: write one request whose opcode and body the caller gives, read the one frame that answers it, and return its type and body — with an =error_response= mapped exactly as every stock method maps it. And reserve a range of opcode bytes Ever will never assign, so that a byte an embedder takes for its own request cannot later become one of Ever's.
+
+/Who is asking./ Reverie, as part (a) of its ask V (=reverie-reviews/ever-ask-V.org=): its attached window and CLI verbs send Reverie-defined requests (=token_refresh=, =send_to_peer=, =connect= and others) to a Reverie process that serves Ever's protocol, and its owner's D49 has them ride Ever's stock client rather than a wrapper of Reverie's own. Checked against =main= =b7203ffff4f2=.
+
+* Motivation
+
+** What is there now
+- =fn send= is private; =publish=, =fetch= and the rest each fix their own =MessageType= and refuse any reply type but their own with =error.UnexpectedResponse=.
+- =MessageType= is non-exhaustive (=protocol-unknown-opcode.org=), so every byte is already a value of it; =writeFrame= and =readFrame= are public. A caller /can/ write the exchange over the codec — and then owns =handleErrorResponse='s mapping, =lastError()='s retention and the connection-loss tags (=client-request-not-sent.org=), which is the discipline =client-as-library-citizen.org= put in the client so that no caller writes it slightly wrong.
+- No byte is promised to anyone. Ever has assigned sixteen request bytes in its life, upward from =0x01=; an embedder picking an unassigned byte today picks one Ever may assign tomorrow, and from then on =ever= and the embedder's server disagree about what that byte asks for.
+
+** Why this is Ever's
+The scope rule in =architecture.org= governs the store: what a client can build correctly on the log does not belong in it. This change adds nothing to the store or the server. It is the client half of the path =embedder-handler-seam.org='s decline pointed embedders down — own your dispatch over the public codec — where the decline added that if the codec path proves too long, the fix is to shorten it rather than to grow =Server=. The server half of an extended protocol is the embedder's own loop; its client half is one exchange under the stock client's discipline, and that is what this exposes. The client learns nothing about any opcode: it is a mechanism, and it serves every server built on =ever.protocol=.
+
+* Goals
+- =Client.request(msg_type, body)= writes one frame and returns the frame that answers it, its type and its body, the body owned by the caller.
+- An =error_response= answer is a =ServerError= tag with =lastError()= holding its code and message, exactly as for every stock method; a code Ever does not send (401, 403, 429 …) is =error.ServerError= with its code retained.
+- Write failure, lost reply and the frame bound are the same three tags as for every stock method.
+- Request bytes =0x40=–=0x7F= and response bytes =0xC0=–=0xFE= are never assigned by Ever, stated in =message.zig= as constants and in =architecture.org='s wire-protocol table.
+- A stock server is unchanged: a reserved byte sent to it is answered 400 /unknown request type/ and the connection kept, as any unassigned byte is.
+
+* Non-Goals
+- Decoding the reply. The client cannot know a server-defined reply's shape; the bytes are returned.
+- An expected reply type. A server-defined opcode has none the client could check; the caller does.
+- Adding request members to the body. The body is written byte for byte; members belong to the bodies the client encodes (=client-request-members.org=).
+- A dispatch helper for the server side.
+
+* Proposal
+#+begin_src zig
+/// One answer to `request`: the reply frame's type and its body.
+pub const Reply = struct {
+    msg_type: protocol.MessageType,
+    body: []const u8,
+    allocator: Allocator,
+    pub fn deinit(self: Reply) void { self.allocator.free(self.body); }
+};
+
+pub fn request(self: *Client, msg_type: protocol.MessageType, body: []const u8) !Reply
+#+end_src
+
+Built on the private =send= and =readFrame=, reusing =handleErrorResponse=; any reply type but =error_response= is returned as it came — Ever's own =*_ok= types included, so a caller may send one of Ever's opcodes with a body it encoded itself.
+
+The reservation, in =message.zig=:
+
+#+begin_src zig
+pub const embedder_request_first: u8 = 0x40;
+pub const embedder_request_last: u8 = 0x7F;
+pub const embedder_response_first: u8 = 0xC0;
+pub const embedder_response_last: u8 = 0xFE;
+#+end_src
+
+=0xFF= stays =error_response= for everyone: a server answering an embedder's request with an error should answer with Ever's frame, so a stock client maps it.
+
+Why these ranges: the upper half of the request space and its response mirror (=request | 0x80=) leave Ever sixty-three request bytes, against the sixteen it has used. Why reserve rather than recommend: a recommendation still lets a later Ever opcode collide; only a promise lets an embedder build on a byte.
+
+* Design Details
+
+** Files expected to change
+- =src/net/client.zig= — =Reply=, =request=.
+- =src/protocol/message.zig= — the four constants and their doc comment beside =MessageType=.
+- =air/context/architecture.org= — the opcode table gains the reserved rows.
+
+** Testing
+- Against a scripted peer: a reserved request byte answered with a reserved response byte and a body — =request= returns both; the same client then sends again and is answered.
+- Against a scripted peer answering =error_response= with 429 and with 409: =error.ServerError= and =error.Conflict=, =lastError()= holding each code and message.
+- Against a stock =Server=: a reserved byte is =error.BadRequest= with /unknown request type/ retained, and a =publish= on the same client then succeeds; =request(.publish, …)= with a body encoded by the caller is answered =publish_ok=.
+- A write failure and a lost reply give =RequestNotSent= and =ConnectionClosed= through =request= as through =publish=.
+
+* History
+- 2026-11-26: Drafted from Reverie's ask V part (a), relayed by reverie-orch. The reservation is this document's own addition: the ask did not request it, and it is what makes the raw request safe to build on. Every claim re-read at =main= =b7203ffff4f2=.

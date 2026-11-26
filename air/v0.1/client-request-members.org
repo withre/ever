@@ -1,0 +1,57 @@
+#+title: Members a Caller Adds to the Client's Requests
+#+state: draft
+#+FILETAGS: :client:protocol:embedder:
+
+* Summary
+Every request the stock =Client= sends is a JSON object whose members are exactly the fields of one of Ever's request structs. A caller that serves its requests through something that reads more — a credential on every request, a hint on one publish — cannot add a member without abandoning the typed method. Add two ways, one per lifetime: =setRequestMembers(members)= sets members that ride every request the client encodes until replaced or cleared (a credential belongs to the connection), and =publishWith(topic, key, value, members)= adds members to one publish (a hint belongs to the message). A stock server ignores both, as it ignores every member it does not model. A member that names one of the request's own fields is refused before anything is written, so a member can never stand in for =topic=, =key= or =value=.
+
+/Who is asking./ Reverie, as part (b) of its ask V (=reverie-reviews/ever-ask-V.org=, both /Widened/ sections): its door reads a =cred= member on every request a client wants raised — =publish=, =fetch=, =create_topic=, =delete_topic=, =list_topics=, =status= and its own opcodes (its =port-token.org=) — and two more, =ext_enqueue= and =hints=, on the publish of a user's submission. Checked against =main= =b7203ffff4f2=.
+
+* Motivation
+
+** What is there now
+- Each method builds its request struct (=protocol.PublishRequest{ .topic, .key, .value }= and so on) and encodes exactly that; five send the literal body ={}=. No method lets a caller add a member.
+- A stock server decodes with =ignore_unknown_fields = true= (=protocol.decodeBody=), so an added member costs a stock server nothing, and the wire already tolerates it — the same property =scan_watermark= relied on to be additive.
+- A duplicate member is a different matter. =std.json= rejects one by default, which makes a stock server answer 400; but a server built on another decoder may keep the first or the last, and then a member named =topic= set on the client would decide where every publish goes. The client is the one place that can refuse it.
+
+** Why two lifetimes, and not one
+A credential is a property of the connection: set at authentication, replaced at refresh, carried by every request in between whatever its opcode. A routing hint is a property of one message. One per-client mechanism would make the second a set-publish-clear dance on every call; one per-call mechanism would add a variant of every method. So: sticky members on the client, and per-call members on =publish=, the one request whose members are per message.
+
+* Goals
+- Members set with =setRequestMembers= are added to the body of every request a stock method encodes, until =setRequestMembers= replaces them or =clearRequestMembers= drops them.
+- =publishWith= adds its own members to one publish, beside the client's.
+- A member named like one of the request's own fields is refused: at compile time for =publishWith=, whose fields are known then, and as =error.MemberConflict= before any byte is written for the client's members against each request, and for a =publishWith= member the client's members also name.
+- A client with no members set encodes every request byte for byte as today.
+- =request= (=client-raw-request.org=) is untouched: its body is the caller's, written byte for byte, and a caller that wants a member there puts it in the body it encodes.
+
+* Non-Goals
+- Any meaning for a member in Ever. The client carries it; a stock server ignores it.
+- Members whose names are known only at run time. Members are a struct, so their names are known when the call is compiled; a dynamic value rides as a field of it (a =std.json.Value= among them).
+- Members inside a request's own fields, or a nested envelope. Members are top-level, beside the request's own.
+
+* Proposal
+#+begin_src zig
+/// Members added to the body of every request this client encodes.
+pub fn setRequestMembers(self: *Client, members: anytype) !void
+pub fn clearRequestMembers(self: *Client) void
+
+/// `publish`, with members of its own beside topic, key and value.
+pub fn publishWith(self: *Client, topic: []const u8, key: ?[]const u8, value: []const u8, members: anytype) !u64
+#+end_src
+
+=members= must be a struct; anything else is a compile error. =setRequestMembers= encodes it once into a buffer the client owns, so the caller's values need not outlive the call, and keeps the field names for the conflict check. Each stock method encodes through one private path that checks the names, encodes the request, and appends the members before the object's closing brace — =std.json='s output for a struct is a minified object, so the splice is exact.
+
+Why not a variant of every method taking members: fifteen methods doubled for a parameter one of them needs per call. Why not members on raw =request= bodies as well: the caller of =request= owns the bytes, and a client that rewrote them would put on the wire bytes the caller never wrote; the caller encoding that body can include the member itself. Why not a credential setter alone, the ask's first shape: the ask widened to members generally on 2026-11-26, and a credential is one member among them.
+
+* Design Details
+
+** Files expected to change
+- =src/net/client.zig= — the two setters, =publishWith=, the encode path every stock method sends through, =deinit= freeing the members.
+
+** Testing
+- A scripted peer records each request body: with =cred= set, the bodies of =publish=, =fetch=, =createTopic=, =listTopics= and =status= carry it beside their own members; after =clearRequestMembers= they are byte for byte what they were before it was set.
+- =publishWith= carries its members and the client's; against a stock =Server= the event is appended and fetched back as its topic, key and value alone.
+- A client member named =topic= makes =publish= return =error.MemberConflict= and the peer receive nothing; the same member does not refuse =listTopics=, which has no =topic= field. A =publishWith= member the client's members also name is =error.MemberConflict=.
+
+* History
+- 2026-11-26: Drafted from Reverie's ask V part (b), relayed by reverie-orch, as widened on 2026-11-26 to caller-given members. Every claim re-read at =main= =b7203ffff4f2=.
