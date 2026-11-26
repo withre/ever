@@ -44,3 +44,6 @@ Truncating the file to its last whole record would also stop the misframing. But
 
 * History
 - 2026-11-26: Drafted with the reproduction above, found while working on =fetch-pattern-byte-bound.org=. Checked at =main= =8112d5dd5c41=.
+- 2026-11-26: Implemented as =24f86e6f=. Negative control, the new-segment check removed: with the cut inside the third record's value, offset 2 reads =third-rec= followed by binary where =appended-after-tear= was written; with the cut inside its header, =next_offset= is 2 where three records were written — the appended one never indexed again. A store that ends on a whole record creates no segment, on either tree. =zig build test= 211/211; at =0.18.0-dev.1005= the library suite passes, 123 and 61.
+
+  Not verified: a real crash or a real full disk — the tear is made by truncating the file, which leaves the same bytes either would. State left at =draft= for the owner to move.
