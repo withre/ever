@@ -38,3 +38,8 @@ Why a flag and not a separate type: every read path is the same code either way,
 
 * History
 - 2026-11-26: Drafted from Reverie's ask, made with its defect report against the torn-tail fix (fixed in =67c587a0=).
+- 2026-11-26: Implemented as =5047d8e3=. Tests: a store whose segment is =0444= read whole through a read-only open, =append= refused, the file and the directory unchanged; the same over a torn tail; =read_only= with =exclusive= refused before =ever.lock= exists; a read-only =TopicManager= answering =fetch= and =listTopics= and refusing =publish=, =createTopic= and =deleteTopic= with its index unchanged.
+
+  Mutations: read-write descriptors under =read_only= read the =0444= store as empty (=expected 3, found 0=); without the refusal in =append=, the kernel refuses the write to the existing segment (=NotOpenForWriting=) but over a torn tail the append makes a new segment — writable, since it is created — and succeeds (=found 2=). So the refusal is the guarantee, and the descriptors are its second line for the files that exist. =zig build test= 220/220 at the pinned Zig and at =0.18.0-dev.1005=.
+
+  Not verified: a reader in another account; the test takes write permission away from the caller instead. State left at =draft= for the owner to move.
