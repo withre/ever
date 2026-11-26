@@ -626,18 +626,37 @@ pub const Log = struct {
             fn f(_: void, a: []u8, b: []u8) bool { return std.mem.order(u8, a, b) == .lt; }
         }.f);
 
+        var last_whole_end: u64 = 0;
         for (seg_names.items) |name| {
             const base_offset = std.fmt.parseInt(u64, name[0 .. name.len - 4], 10) catch continue;
             const file = self.dir.openFile(self.io, name, .{ .mode = .read_write }) catch continue;
             const stat = file.stat(self.io) catch { file.close(self.io); continue; };
             var seg = Segment{ .base_offset = base_offset, .file = file, .size = stat.size };
-            self.buildPositionIndex(&seg) catch { seg.deinit(self.allocator, self.io); continue; };
+            last_whole_end = self.buildPositionIndex(&seg) catch { seg.deinit(self.allocator, self.io); continue; };
             if (seg.eventCount() > 0) self.next_offset = base_offset + seg.eventCount();
             try self.segments.append(self.allocator, seg);
         }
+
+        // A last segment with bytes past its last whole record ends in a
+        // record that was cut short: a crash mid-write, or a write a full
+        // disk ended part-way. The index stopped before it, rightly. But the
+        // segment's size is the file's, so the next append would land after
+        // those bytes, and at the next recovery the partial record's header
+        // names a length the longer file now satisfies: it reads as whole,
+        // and the record appended behind it is lost to the misframing. So
+        // nothing is ever written there: new records go to a new segment.
+        // Not a truncation, which would also destroy whatever whole records
+        // follow a header corrupted mid-file, where recovery stops the same
+        // way. (air/v0.1/store-torn-tail.org)
+        if (self.segments.items.len > 0 and last_whole_end < self.activeSegment().size)
+            try self.createSegment(self.next_offset);
     }
 
-    fn buildPositionIndex(self: *Log, seg: *Segment) !void {
+    /// Index the whole records of `seg`, from its start to the first record
+    /// that is cut short or that a header misnames. Returns the byte offset
+    /// just past the last whole record: less than `seg.size` when the
+    /// segment ends in bytes no record accounts for.
+    fn buildPositionIndex(self: *Log, seg: *Segment) !u64 {
         var pos: u64 = 0;
         var header_buf: [Event.header_size]u8 = undefined;
         while (pos < seg.size) {
@@ -648,6 +667,7 @@ pub const Log = struct {
             try seg.positions.append(self.allocator, pos);
             pos += total;
         }
+        return pos;
     }
 };
 
@@ -1236,5 +1256,74 @@ test "Log readBatchBounded: a byte budget ends the batch, across a segment's end
         }
         try std.testing.expectEqual(c.want, events.len);
         for (events, 0..) |e, i| try std.testing.expectEqual(c.start + i, e.offset);
+    }
+}
+
+// ── A torn tail (air/v0.1/store-torn-tail.org) ─────────────────────────────
+
+/// Append three records, then cut `cut` bytes off the segment's end: the
+/// third record is left partial, as a crash mid-write or a full disk would.
+fn tearThirdRecordForTest(dir: Dir, cut: u64) !void {
+    const io = std.testing.io;
+    {
+        var log = try Log.init(std.testing.allocator, io, dir, .{ .sync_on_append = false });
+        defer log.deinit();
+        _ = try log.append("t", null, "first-record");
+        _ = try log.append("t", null, "second-record");
+        _ = try log.append("t", null, "third-record-torn");
+    }
+    const f = try dir.openFile(io, "00000000000000000000.log", .{ .mode = .read_write });
+    defer f.close(io);
+    try f.setLength(io, (try f.stat(io)).size - cut);
+}
+
+fn expectTornTailRecovers(cut: u64) !void {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tearThirdRecordForTest(tmp.dir, cut);
+    const torn_size = (try tmp.dir.statFile(io, "00000000000000000000.log", .{})).size;
+
+    {
+        var log = try Log.init(std.testing.allocator, io, tmp.dir, .{ .sync_on_append = false });
+        defer log.deinit();
+        try std.testing.expectEqual(@as(u64, 2), try log.append("t", null, "appended-after-tear"));
+    }
+
+    // The restart that used to misframe: the partial record's header now
+    // fits inside the file, if anything was written after it.
+    var log = try Log.init(std.testing.allocator, io, tmp.dir, .{ .sync_on_append = false });
+    defer log.deinit();
+    try std.testing.expectEqual(@as(u64, 3), log.next_offset);
+    const want = [_][]const u8{ "first-record", "second-record", "appended-after-tear" };
+    for (want, 0..) |value, i| {
+        const e = (try log.read(std.testing.allocator, i)).?;
+        defer freeEvent(std.testing.allocator, e);
+        try std.testing.expectEqual(@as(u64, i), e.offset);
+        try std.testing.expectEqualStrings(value, e.value);
+    }
+    // The partial bytes are where the cut left them; nothing was written
+    // after them.
+    try std.testing.expectEqual(torn_size, (try tmp.dir.statFile(io, "00000000000000000000.log", .{})).size);
+}
+
+test "Log: a record appended after a torn tail survives the next restart" {
+    try expectTornTailRecovers(8); // cut inside the third record's value
+}
+
+test "Log: a tail torn inside a header recovers the same way" {
+    // The third record is 26 + 1 + 17 = 44 bytes; leave 10 of its header.
+    try expectTornTailRecovers(34);
+}
+
+test "Log: reopening a store that ends on a whole record creates no segment" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    for (0..3) |_| {
+        var log = try Log.init(std.testing.allocator, io, tmp.dir, .{ .sync_on_append = false });
+        defer log.deinit();
+        _ = try log.append("t", null, "v");
+        try std.testing.expectEqual(@as(usize, 1), log.segments.items.len);
     }
 }
