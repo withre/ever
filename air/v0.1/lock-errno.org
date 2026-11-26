@@ -1,0 +1,29 @@
+#+title: A Filesystem That Cannot Lock Is Not a Store That Is Running
+#+state: draft
+#+FILETAGS: :store:cli:bug:
+
+* Summary
+=acquireLockFile= maps every nonzero =flock= result to =error.StoreLocked=, and =ever status='s probe reports every failed =flock= as =lock_held=. On a filesystem that cannot take an =flock= at all (=ENOLCK=, =EOPNOTSUPP=, =EINVAL=: some network and FUSE mounts), =ever start= therefore says the directory "is held by a live process" and tells the user to go and find it, and =ever status= reports the store held — a holder that does not exist. Classify the result once, in =store.classifyFlock=: only =EWOULDBLOCK= is a holder; =EINTR= retries; the three above are =error.LockUnsupported=, which =ever start= reports as what it is; anything else is =error.Unexpected=. The probe reports held only for =EWOULDBLOCK=.
+
+/Who is asking./ Reverie's E7 (=~/.local/state/ace-reverie/EVER-ISSUES.md=; its round-29 reader's F2), with the fix it suggested. Checked at =a738c5a4=, on top of =main=.
+
+* Goals
+- =StoreLocked= means another open file description holds =ever.lock=, and nothing else.
+- A filesystem that cannot lock is =error.LockUnsupported= from =Log.init=, and =ever start= says the filesystem cannot take an =flock=.
+- =ever status='s =lock_held= is true only for =EWOULDBLOCK=: where nobody can take the lock, nobody holds it.
+- One function decides, for both callers.
+
+* Non-Goals
+- Running a store without exclusion where =flock= is unsupported. =ever start= still refuses; it now says why.
+
+* Design Details
+- =src/store/store.zig= — =FlockOutcome=, =classifyFlock=, =acquireLockFile= through it.
+- =src/store/status.zig= — =checkLockHeld= through it.
+- =src/main.zig= — =LockUnsupported='s message.
+
+** Testing
+- =classifyFlock= over =SUCCESS=, =AGAIN=, =NOLCK=, =OPNOTSUPP=, =INVAL=, =INTR= and =BADF=.
+- The existing exclusive-open tests keep =StoreLocked= for a real second opener.
+
+* History
+- 2026-11-26: Drafted and implemented from Reverie's E7. Not verified on a filesystem that refuses =flock=: none was at hand, so the mapping is tested as a function and the held path by the existing two-opener tests. State left at =draft= for the owner to move.

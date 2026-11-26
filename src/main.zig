@@ -1681,6 +1681,8 @@ fn startServer(allocator: std.mem.Allocator, io: Io, ctx: *const cli.Context, en
         error.LockFileVanished => std.process.fatal("ever.lock vanished after locking '{s}'; another process may hold the previous lock file. Refusing to start.", .{actual_data_dir}),
         error.LockFileReplaced => std.process.fatal("ever.lock in '{s}' was replaced after locking; another process may hold the previous one. Refusing to start.", .{actual_data_dir}),
         error.LockFileUnavailable => std.process.fatal("cannot create lockfile in '{s}'.", .{actual_data_dir}),
+        error.LockUnsupported => std.process.fatal("the filesystem under '{s}' cannot take an flock, so ever.lock cannot keep a second store out of it. " ++
+            "Use a data directory on a local filesystem.", .{actual_data_dir}),
         else => return err,
     };
     defer topic_manager.deinit();

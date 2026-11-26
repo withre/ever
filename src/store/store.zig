@@ -119,7 +119,8 @@ pub const Config = struct {
     /// segment is read, and hold it for the Log's lifetime. `ever start`
     /// sets this; an embedder that is the sole writer of its directory
     /// should too. Init fails with error.StoreLocked if another opener
-    /// holds it. The lock belongs to the open file description: it is
+    /// holds it, and error.LockUnsupported if the directory's filesystem
+    /// cannot take an flock at all — there it cannot exclude anyone. The lock belongs to the open file description: it is
     /// released when the Log is deinited or the process dies, and it is
     /// inherited by a child that is forked without exec — createFile opens
     /// O_CLOEXEC, so exec'd children (hooks) are safe.
@@ -147,10 +148,36 @@ fn acquireLockFile(io: Io, dir: Dir, permissions: File.Permissions) !File {
     errdefer lock_file.close(io);
     const LOCK_EX = 2;
     const LOCK_NB = 4;
-    if (std.os.linux.flock(lock_file.handle, LOCK_EX | LOCK_NB) != 0)
-        return error.StoreLocked;
+    while (true) {
+        const rc = std.os.linux.flock(lock_file.handle, LOCK_EX | LOCK_NB);
+        switch (classifyFlock(std.os.linux.errno(rc))) {
+            .acquired => break,
+            .interrupted => continue,
+            .held => return error.StoreLocked,
+            .unsupported => return error.LockUnsupported,
+            .failed => return error.Unexpected,
+        }
+    }
     try verifyLockFileIdentity(io, dir, lock_file);
     return lock_file;
+}
+
+/// What a non-blocking `flock` result says about the lock. Only
+/// `EWOULDBLOCK` means another open file description holds it; a filesystem
+/// that cannot lock at all (`ENOLCK`, `EOPNOTSUPP`, `EINVAL`) is not a live
+/// holder, and reading it as one sends the user looking for a process that
+/// does not exist. Shared by `acquireLockFile` and `ever status`'s probe so
+/// the two cannot disagree. (air/v0.1/lock-errno.org)
+pub const FlockOutcome = enum { acquired, interrupted, held, unsupported, failed };
+
+pub fn classifyFlock(err: std.os.linux.E) FlockOutcome {
+    return switch (err) {
+        .SUCCESS => .acquired,
+        .INTR => .interrupted,
+        .AGAIN => .held, // EWOULDBLOCK is EAGAIN on Linux
+        .NOLCK, .OPNOTSUPP, .INVAL => .unsupported,
+        else => .failed,
+    };
 }
 
 /// After a successful flock, confirm the file we hold is still the file at
@@ -1326,4 +1353,18 @@ test "Log: reopening a store that ends on a whole record creates no segment" {
         _ = try log.append("t", null, "v");
         try std.testing.expectEqual(@as(usize, 1), log.segments.items.len);
     }
+}
+
+// ── What a failed flock means (air/v0.1/lock-errno.org) ────────────────────
+
+test "classifyFlock: only EWOULDBLOCK is a live holder" {
+    // A filesystem that cannot lock is not "held by a live process": that
+    // message sends the user after a process that does not exist.
+    try std.testing.expectEqual(FlockOutcome.acquired, classifyFlock(.SUCCESS));
+    try std.testing.expectEqual(FlockOutcome.held, classifyFlock(.AGAIN));
+    try std.testing.expectEqual(FlockOutcome.unsupported, classifyFlock(.NOLCK));
+    try std.testing.expectEqual(FlockOutcome.unsupported, classifyFlock(.OPNOTSUPP));
+    try std.testing.expectEqual(FlockOutcome.unsupported, classifyFlock(.INVAL));
+    try std.testing.expectEqual(FlockOutcome.interrupted, classifyFlock(.INTR));
+    try std.testing.expectEqual(FlockOutcome.failed, classifyFlock(.BADF));
 }

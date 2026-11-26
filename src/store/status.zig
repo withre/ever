@@ -14,7 +14,8 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Dir = Io.Dir;
 const net = Io.net;
-const Event = @import("store.zig").Event;
+const store_mod = @import("store.zig");
+const Event = store_mod.Event;
 
 pub const TopicInfo = struct {
     name: []const u8,
@@ -380,14 +381,23 @@ fn checkLockHeld(io_: Io, dir: Dir) bool {
     const LOCK_EX: i32 = 2;
     const LOCK_NB: i32 = 4;
     const LOCK_UN: i32 = 8;
-    const result = std.os.linux.flock(file.handle, LOCK_EX | LOCK_NB);
-    if (result == 0) {
-        // Lock acquired — no server running. Release immediately.
-        _ = std.os.linux.flock(file.handle, LOCK_UN);
-        return false;
+    while (true) {
+        const result = std.os.linux.flock(file.handle, LOCK_EX | LOCK_NB);
+        switch (store_mod.classifyFlock(std.os.linux.errno(result))) {
+            .acquired => {
+                // Lock acquired — no server running. Release immediately.
+                _ = std.os.linux.flock(file.handle, LOCK_UN);
+                return false;
+            },
+            .interrupted => continue,
+            // Another open file description holds it: a live store.
+            .held => return true,
+            // A filesystem that cannot lock cannot have a holder either;
+            // reporting one sends the user after a process that does not
+            // exist. (air/v0.1/lock-errno.org)
+            .unsupported, .failed => return false,
+        }
     }
-    // Lock failed — server is running
-    return true;
 }
 
 /// Format a millisecond duration as a compact human string (e.g. "1d 2h 3m 4s").
