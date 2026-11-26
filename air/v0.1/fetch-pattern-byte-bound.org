@@ -55,3 +55,12 @@ Why a second function and not a parameter on the first: =fetchPatternByOffset= i
 
 * History
 - 2026-11-26: Drafted from Reverie's ask X, relayed by reverie-orch. Taken for the store; the server half the ask offered as optional is left for a separate decision, with the reason above. Every claim re-read at =main= =2bd949e7c41a=.
+- 2026-11-26: Implemented as =54efa025=: =Log.readBatchBounded=, =TopicManager.fetchPatternByOffsetBounded=, =readBatch= and =fetchPatternByOffset= through them unchanged in signature, and =internal_scan_max_bytes= (16 MiB) for the hook daemon's pattern path and =countPatternByOffset='s chunks. Every existing test passes unchanged.
+
+  Tests and their mutations: a budget ending a batch, across a segment's end, zero still taking one (=readBatchBounded= ignoring its budget: =expected 2, found 4=); payloads within the bound and three resumed calls returning what one unbounded call does (the scan keeping a match past the bound: =expected 2, found 3=); a first match larger than the bound returned alone (the scan refusing it: =expected 1, found 0=); and peaks through a counting allocator — 40 records of 64 KiB under a count of 30, the bounded scan within 256 KiB plus one record where the unbounded one holds over 30 records, and =countPatternByOffset= over 40 MiB of 1 MiB records within 16 MiB plus one record (unbounded: fails). One expectation in the payload test was mine and wrong: with the bound spent the scan stops reading, so its watermark is one past the event it returned, short of a non-match it never examined — the ask's own wording, and the test says so now.
+
+  =zig build test= 208/208, ReleaseSafe 207/207 before the count test was added; at =0.18.0-dev.1005= the library suite passes, 120 and 61. Against =ever start=: a pattern hook delivered three 8 MiB events and a small one, in order, =Pending= back to 0.
+
+  Found on the way and not this document's: every hook exits 127 for an event whose JSON exceeds about 128 KiB — the payload is inlined into the =sh -c= string as =EVER_DATA='…'=, and Linux caps one argv string at =MAX_ARG_STRLEN= (32 pages). At =b7203ffff4f2= too: a 100 KB event ran, a 140 KB one exited 127. Reported separately.
+
+  Not verified: a log with a torn tail, whose last recovered record's extent over-counts (argued, not tested). State left at =draft= for the owner to move.
