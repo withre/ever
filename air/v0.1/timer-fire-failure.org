@@ -1,0 +1,49 @@
+#+title: A Timer That Cannot Fire Fails Once per Schedule, and Is Refused Where It Can Be
+#+state: draft
+#+FILETAGS: :store:orchestrator:bug:
+
+* Summary
+Two defects that together ran for nine days on the owner's machine. =TimerDaemon.tick= logs a failed fire and =continue=s without moving anything, so =shouldFire= is true again a second later: a timer that fails for a reason that lasts is retried every second, a log line each, for as long as it exists. And =timer add= accepts a topic no publish can take, which makes exactly such a timer. A failed fire is now tried again at the timer's next scheduled time, with one log line saying when; and the timer table refuses a topic =validateTopicName= refuses, which the server answers 400.
+
+/Who is asking./ Reverie's E11 and E12 (=~/.local/state/ace-reverie/EVER-ISSUES.md=): timer =ref-watchdog=, not Reverie's, was registered with its topic set to a script path; every fire failed =error.InvalidName=; it failed 812,196 times from 2026-11-14 03:53:48 until it was removed on 2026-11-23, making the store's console log 60 MB of this one error. Checked at =293fd52d=, the torn-tail fix's History, on top of =main=.
+
+* Motivation
+
+** What is there now
+- =tick= calls =fireTimer=; on an error it logs =Timer '<name>' fire error: <err>= and continues. =last_fired_at= moves only in =updateFired=, on success, so =shouldFire= — next fire from =last_fired_at=, or from =created_at= if never fired — stays true. The daemon ticks every second.
+- =fireTimer= also logs =publish failed= before returning the error: two lines per failed second.
+- =TimerTable.add= checks the name for duplicates and nothing about the topic; =handleAddTimer= passes the request's topic straight through. =fireTimer= creates the topic on the first fire if it does not exist, and that create is where =InvalidName= comes from — every second.
+
+** Why the next scheduled time
+It is the cadence the timer's owner chose for it: a timer every five minutes that cannot fire says so every five minutes. A backoff would invent a schedule nobody asked for; disabling after N failures is a policy, and whether to have one is a separate decision. Neither =last_fired_at= nor =fire_count= moves, because nothing fired; the retry time is kept in memory, so a restart tries once more and defers again.
+
+* Goals
+- A failed fire is not tried again before the timer's next scheduled time after the failure; one log line per failed attempt, naming the error and the seconds to the next attempt.
+- A failure is not a fire: =last_fired_at= and =fire_count= stay where they were.
+- A topic =validateTopicName= refuses is refused at =TimerTable.add= and =addOneShot= (=error.InvalidName=), which =handleAddTimer= answers =400 invalid topic name=.
+
+* Non-Goals
+- Disabling a timer after repeated failures.
+- Timers already on disk with a bad topic. Guards are not retroactive (=implementation-guide.org=); such a timer now fails once per schedule instead of once a second.
+- A one-shot timer that fails: it is retried after its delay again, as any other timer is after its interval, and is removed only once it fires.
+
+* Proposal
+- =Timer.retry_at: i64 = 0= — epoch seconds before which a timer whose last fire failed is not tried; copied by =deepCopyTimer= so the daemon's snapshot carries it; not persisted.
+- =TimerTable.deferRetry(name, at_secs)=; =updateFired= clears =retry_at=.
+- =TimerDaemon.deferAfterFailure=, called from =tick= and =catchUpMissedFires=: =retry_at = schedule.nextFire(now)=, one log line. =shouldFire= is false while =retry_at= is ahead.
+- =TimerTable.addFull= calls =validateTopicName=; =handleAddTimer= maps =InvalidName= to 400.
+- The timer log is silent in test builds: a test binary that writes to stderr is reported by =zig build test= under a /failed command/ line even when every test passes.
+
+* Design Details
+
+** Files expected to change
+- =src/store/timers.zig= — the field, the two table methods, the daemon's deferral, the validation.
+- =src/net/server.zig= — the 400.
+
+** Testing
+- A timer on a deleted topic, due: the first tick fails and defers an interval ahead; two more ticks do not try again; =last_fired_at= and =fire_count= are 0; with the retry time passed, one more attempt. Negative control: the =shouldFire= check removed, three attempts in three ticks.
+- =TimerTable.add= and =addOneShot= refuse a script path and a wildcard as topics. Negative control: the validation removed, the add succeeds.
+- Over the wire, =timer add= with a script path for a topic is =error.BadRequest= with /invalid topic name/, and a valid timer on the same connection is added.
+
+* History
+- 2026-11-26: Drafted from Reverie's E11 and E12. Checked at =293fd52d=.
