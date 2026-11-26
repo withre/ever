@@ -327,6 +327,11 @@ pub fn encodeFrame(buf: []u8, msg_type: MessageType, body: []const u8) error{Buf
 /// 40ms on Linux. That was ~41ms on every response Ever sent after the first
 /// on a connection, measured as header in 0.32ms and body 40.76ms later.
 /// See air/v0.1/protocol-frame-single-write.org.
+///
+/// Success means the frame's last byte is in the socket's send buffer; an
+/// error means it is not, so the peer has not received a complete frame.
+/// `error.WouldBlock` is `EAGAIN`: on a blocking socket, the `SO_SNDTIMEO`
+/// the caller set expired with nothing more written.
 pub fn writeFrame(fd: std.posix.fd_t, msg_type: MessageType, body: []const u8) !void {
     var header: [HEADER_SIZE]u8 = undefined;
     header[0] = PROTOCOL_VERSION;
@@ -367,8 +372,14 @@ fn writevAll(fd: std.posix.fd_t, header: []const u8, body: []const u8) !void {
             switch (errno) {
                 32 => return error.BrokenPipe, // EPIPE
                 104 => return error.ConnectionResetByPeer, // ECONNRESET
-                11 => continue, // EAGAIN
-                4 => continue, // EINTR
+                // EAGAIN. On a blocking socket this is `SO_SNDTIMEO`
+                // expiring with nothing written; retrying it waited the
+                // whole timeout again, for ever, so a peer that stopped
+                // reading held the writer past every deadline the caller
+                // set. Report it, as a read's timeout already reports.
+                // (air/v0.1/client-request-not-sent.org)
+                11 => return error.WouldBlock,
+                4 => continue, // EINTR: interrupted before writing anything
                 else => return error.Unexpected,
             }
         }
@@ -661,6 +672,23 @@ test "readFrame: a body cut short is IncompleteBody, freed once" {
     try std.testing.expectEqualStrings(&whole_body, whole.body);
 
     try std.testing.expectError(error.IncompleteBody, readFrame(std.testing.allocator, fds[0]));
+}
+
+test "writeFrame: a send timeout is WouldBlock, not retried for ever" {
+    const fds = try testSocketPair();
+    defer _ = std.os.linux.close(fds[0]);
+    defer _ = std.os.linux.close(fds[1]);
+
+    // Nobody reads fds[0], and the frame is larger than both buffers, so the
+    // write blocks; the timeout set on the writer's socket must end it.
+    // (air/v0.1/client-request-not-sent.org)
+    const timeout: std.posix.timeval = .{ .sec = 0, .usec = 200_000 };
+    try std.posix.setsockopt(fds[1], std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&timeout));
+    const body = try std.testing.allocator.alloc(u8, 4 * 1024 * 1024);
+    defer std.testing.allocator.free(body);
+    @memset(body, 'b');
+
+    try std.testing.expectError(error.WouldBlock, writeFrame(fds[1], .publish, body));
 }
 
 test "readFrame: a header alone naming the largest body is IncompleteBody, freed once" {
