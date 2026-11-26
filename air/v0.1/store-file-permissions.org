@@ -58,3 +58,8 @@ Why =std.Io.File.Permissions= and not =?std.posix.mode_t= as the ask sketched: i
 
 * History
 - 2026-11-26: Drafted from Reverie's ask W, relayed by reverie-orch, with its E14. Every claim re-read at =main= =071f498f649b=.
+- 2026-11-26: Implemented as =ce6325f2=: =store.Config.file_permissions= and =topic.Config.file_permissions=, forwarded by =TopicManager.init=; =createSegment= and =acquireLockFile= pass it. Three =Log= tests under a =umask= of =002= — a caller-given =0600= on the first segment, a rolled one and =ever.lock=; =0664= for all three with nothing set; a reopened store leaving its old segment =0664= and creating the next =0600= — and one =TopicManager= test for the forward.
+
+  Negative control, the field present and passed to neither create: the =0600= tests and the forward test find =0664= (=expected 384, found 436=); the default test passes on both, as the control. =zig build test= 203/203 at the pinned Zig; at =0.18.0-dev.1005= the library suite passes, 115 and 61.
+
+  Not verified: a filesystem whose create ignores the mode it is given (a FAT mount, a directory whose default ACL replaces the =umask=) — the store passes the mode and the kernel decides. =ever start= is unchanged, as the Non-Goals say. State left at =draft= for the owner to move.
