@@ -1,0 +1,57 @@
+#+title: A Pattern Scan Bounded by Bytes as Well as by Count
+#+state: draft
+#+FILETAGS: :store:embedder:performance:
+
+* Summary
+=TopicManager.fetchPatternByOffset= is bounded by a count and nothing else, and reads in chunks of up to =max_count + 16= records allocated whole, so the memory one call holds is the count times the largest record. A count that is cheap for small records holds gigabytes for one call when a run of large records falls inside it. Add a byte bound beside the count: =fetchPatternByOffsetBounded(…, max_count, max_bytes)= stops before the match that would carry the bytes it holds past the bound — always keeping the first match, so a caller always moves — and sizes each chunk it reads by the bytes it has left, so the bytes in hand, kept and read, stay within the bound plus one record. =Log.readBatchBounded= is the chunk read's half. The store's own two scanners adopt it: the hook daemon's pattern path, and =countPatternByOffset=, which reads 256 whole records at a time only to count them.
+
+/Who is asking./ Reverie, as its ask X (=reverie-reviews/ever-ask-X.org=): it rebuilds a session at startup by calling =fetchPatternByOffset= in process from offset 0, its records may be megabytes (an image stored inline, up to 15 MiB each), and until a byte bound exists it passes =max_count = 18=, the largest whose worst case fits its 512 MiB budget — a call per eighteen records, each re-reading up to sixteen. Checked against =main= =2bd949e7c41a=.
+
+* Motivation
+
+** What is there now
+- Each pass of the scan reads =room = min(max_count - kept + 16, 256)= records, capped at the head captured on entry, through =Log.readBatch=, which snapshots their positions under =Log.mutex= and reads every one whole outside it, allocating each payload. The sixteen records of slack absorb markers and non-matches so the buffer can fill without another round trip. So a call holds at most =max_count + 16= payloads, and nothing bounds their bytes.
+- =countPatternByOffset=, which =list_hooks= runs for each pattern hook's /Pending/, reads chunks of 256 whole records to tally matches, values and all. On a log of 15 MiB records that is about 3.8 GiB in hand per chunk, inside the server, to answer =ever hook list=.
+- The hook daemon reads each pattern hook's backlog 100 matches at a time: up to 116 whole records in hand per hook per tick.
+- The positions the snapshot already takes give each record's extent — the next record's position, or the segment's size for the last — so a byte budget can be applied under the mutex, before anything is allocated.
+
+** Why it is the store's
+A caller cannot bound a call's memory from outside it: the count is its only lever, and the count it must pass is set by the largest record it might meet, not the records it does meet. The scan holds the positions and the extents; the bound belongs where they are. And it is a mechanism: one more limit on one call, no policy about what may be stored.
+
+* Goals
+- =fetchPatternByOffsetBounded(allocator, pattern, start_offset, max_count, max_bytes: ?u64)= returns when the next match would take the payload bytes of the events it holds past =max_bytes=, its watermark stopping before that match, exactly as it stops before the first undelivered match when the count fills.
+- The first match is always returned, whatever its size, so a caller always moves.
+- Each chunk is read within the bytes the call has left, at least one record: in hand, kept and read, are within =max_bytes= plus one record.
+- =max_bytes = null= is today's behaviour; =fetchPatternByOffset= and =Log.readBatch= keep their signatures and become the unbounded case.
+- The hook daemon's pattern path and =countPatternByOffset= read within a bound of their own.
+
+* Non-Goals
+- Any change to the watermark's meaning or the count's. The watermark still may pass offsets examined and ruled out, and never a match not delivered.
+- A limit on what may be appended. The bound is on one call's memory.
+- Reading a record's topic without its value. A scan rules a record out by its topic, so a run of large records on other topics is read whole, a record at a time once the budget is spent: bounded, not cheap. A header-and-topic read for the rule-out would make it cheap and is a separate change.
+- The exact-topic paths (=fetch=, =fetchAfterOffset=), which the hook daemon's exact hooks use: they read one record at a time but keep up to their count, unbounded by bytes.
+- The stock server's fetch. A pattern fetch's =fetch_ok= can exceed =MAX_MESSAGE_SIZE=, which its own client's =readFrame= refuses; bounding what =handleFetch= sends is a protocol change with its own edge — a record whose encoding alone exceeds the frame — and is decided separately.
+
+* Proposal
+- =Log.readBatchBounded(allocator, start_offset, max_count, max_bytes: ?u64)=. Under the mutex, take records in order while the count allows and, with a bound, while their payloads — extent less the 26-byte header — fit the bytes left, always at least one. A torn tail after a crash makes the last recovered record's extent run to the segment's end; that over-counts, which only ends a chunk early. =readBatch= is the null case; =countRead= counts what the snapshot took, before the read, as before.
+- =TopicManager.fetchPatternByOffsetBounded=: the chunk loop passes =max_bytes - held= to =readBatchBounded=; a match that would take =held= past the bound, with at least one event kept, ends the scan before it, freeing it and the rest of the chunk; with the bytes spent the loop reads no further. =fetchPatternByOffset= is the null case.
+- The hook daemon's pattern path passes 16 MiB — the frame bound, the size of the largest record a client can publish — and =countPatternByOffset= reads its chunks within 16 MiB as well.
+
+Why a second function and not a parameter on the first: =fetchPatternByOffset= is library API an embedder calls in process, and a fifth parameter would change every call site for a caller that wants nothing new. Why the payload — topic, key and value — and not the value alone as the ask has it: the payload is the allocation, and the allocation is what the bound is for.
+
+* Design Details
+
+** Files expected to change
+- =src/store/store.zig= — =readBatchBounded=, =readBatch= through it.
+- =src/store/topic.zig= — =fetchPatternByOffsetBounded=, =fetchPatternByOffset= through it, =countPatternByOffset='s chunk read.
+- =src/store/hooks.zig= — the pattern path's call.
+
+** Testing
+- A log of records of known sizes: with a bound B, the events returned total at most B, or are exactly one when the first match alone exceeds B; the watermark is one past the last returned and before the next match; resuming from it returns the rest, and together the calls return what one unbounded call does.
+- Markers and non-matches between matches are ruled out and passed, and a match that does not fit stops the scan with its offset still ahead of the watermark.
+- A counting allocator around a call over large records: the peak bytes live stay within B plus one record, where the same call unbounded peaks at the count's worth. Negative control: the bound plumbed through and ignored by =readBatchBounded= peaks above it.
+- =readBatchBounded= alone: a budget stops a chunk; a budget of zero still returns one record; =null= returns the count.
+- Every existing =fetchPatternByOffset= and =countPatternByOffset= test passes unchanged.
+
+* History
+- 2026-11-26: Drafted from Reverie's ask X, relayed by reverie-orch. Taken for the store; the server half the ask offered as optional is left for a separate decision, with the reason above. Every claim re-read at =main= =2bd949e7c41a=.
