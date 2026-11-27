@@ -414,6 +414,14 @@ pub const Log = struct {
                 self.synced_watermark = self.next_offset;
                 self.sync_cond.broadcast(self.io);
             }
+            // A torn tail in a segment that holds no whole record: recovery
+            // left `next_offset` at that segment's own base, so the segment
+            // this rotation makes would take its name, and opening that name
+            // would be opening the torn file again, to write behind its
+            // partial record. Move it aside first; its bytes are kept.
+            if (self.rotate_before_append and self.segments.items.len != 0 and
+                self.activeSegment().base_offset == offset)
+                try self.moveTornSegmentAside();
             try self.createSegment(offset);
             self.rotate_before_append = false;
         }
@@ -648,16 +656,40 @@ pub const Log = struct {
         };
     }
 
+    /// Create the segment that starts at `base_offset`. It must be a new
+    /// file: a segment's name is its base offset, so an existing file of
+    /// that name is another segment's, and opening it as this one's would
+    /// write this one's records behind that one's bytes. `exclusive` makes
+    /// that `error.PathAlreadyExists` instead of a store that misframes at
+    /// its next open. (air/v0.1/store-torn-tail.org)
     fn createSegment(self: *Log, base_offset: u64) !void {
         var name_buf: [40]u8 = undefined;
-        const name = std.fmt.bufPrint(&name_buf, "{d:0>20}.log", .{base_offset}) catch unreachable;
-        const file = self.dir.createFile(self.io, name, .{
+        const name = segmentName(&name_buf, base_offset);
+        const file = try self.dir.createFile(self.io, name, .{
             .read = true,
             .truncate = false,
+            .exclusive = true,
             .permissions = self.config.file_permissions,
-        }) catch |err| return err;
-        const stat = file.stat(self.io) catch |err| { file.close(self.io); return err; };
+        });
+        errdefer file.close(self.io);
+        const stat = try file.stat(self.io);
         try self.segments.append(self.allocator, .{ .base_offset = base_offset, .file = file, .size = stat.size });
+    }
+
+    /// Rename the active segment's file to `<name>.torn-<ms>`, out of
+    /// recovery's sight (it reads only `*.log`), and drop the segment.
+    /// Only for a segment that holds no whole record, so no reader's
+    /// snapshot can reference its file. Caller holds `mutex`.
+    fn moveTornSegmentAside(self: *Log) !void {
+        const seg = self.activeSegment();
+        std.debug.assert(seg.eventCount() == 0);
+        var name_buf: [40]u8 = undefined;
+        const name = segmentName(&name_buf, seg.base_offset);
+        var aside_buf: [64]u8 = undefined;
+        const aside = std.fmt.bufPrint(&aside_buf, "{s}.torn-{d}", .{ name, getMilliTimestamp() }) catch unreachable;
+        try self.dir.rename(name, self.dir, aside, self.io);
+        var torn = self.segments.pop().?;
+        torn.deinit(self.allocator, self.io);
     }
 
     fn recover(self: *Log) !void {
@@ -726,6 +758,12 @@ pub const Log = struct {
         return pos;
     }
 };
+
+/// A segment's file name: its base offset, zero-padded so names sort as the
+/// offsets do.
+fn segmentName(buf: *[40]u8, base_offset: u64) []const u8 {
+    return std.fmt.bufPrint(buf, "{d:0>20}.log", .{base_offset}) catch unreachable;
+}
 
 /// Free an event returned by Log.read/readBatch.
 /// The payload (topic + key + value) is a single contiguous allocation.
@@ -1489,4 +1527,107 @@ test "Log read_only with exclusive is refused" {
     try std.testing.expectError(error.ReadOnlyExclusive, Log.init(std.testing.allocator, io, tmp.dir, .{ .read_only = true, .exclusive = true }));
     // Refused before the lock: no ever.lock was created.
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, lock_file_name, .{}));
+}
+
+// ── A segment's torn first record (air/v0.1/store-torn-tail.org) ───────────
+
+/// Names in `dir` that start with `prefix`.
+fn countNamesForTest(dir: Dir, prefix: []const u8) !usize {
+    var count: usize = 0;
+    var it = dir.iterate();
+    while (try it.next(std.testing.io)) |entry| {
+        if (std.mem.startsWith(u8, entry.name, prefix)) count += 1;
+    }
+    return count;
+}
+
+test "Log: a segment whose first record is torn is moved aside, not written behind" {
+    // Reverie's case: 80-byte segments, so the third record is the first of
+    // segment 2, and the tear leaves that segment no whole record. Recovery
+    // leaves next_offset at 2, the torn segment's own base, so the segment
+    // the first append makes would have its name.
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const torn_name = "00000000000000000002.log";
+    {
+        var log = try Log.init(std.testing.allocator, io, tmp.dir, .{ .max_segment_size = 80, .sync_on_append = false });
+        defer log.deinit();
+        for ([_][]const u8{ "first-rec", "second-re", "third-rec" }) |v| _ = try log.append("t", null, v);
+        try std.testing.expectEqual(@as(usize, 2), log.segments.items.len);
+    }
+    {
+        const f = try tmp.dir.openFile(io, torn_name, .{ .mode = .read_write });
+        defer f.close(io);
+        try f.setLength(io, (try f.stat(io)).size - 8);
+    }
+    const torn_size = (try tmp.dir.statFile(io, torn_name, .{})).size;
+    {
+        var log = try Log.init(std.testing.allocator, io, tmp.dir, .{ .max_segment_size = 80, .sync_on_append = false });
+        defer log.deinit();
+        try std.testing.expectEqual(@as(u64, 2), log.next_offset);
+        try std.testing.expectEqual(@as(u64, 2), try log.append("t", null, "crash"));
+        // One segment for base 2, not the torn file listed twice.
+        try std.testing.expectEqual(@as(usize, 2), log.segments.items.len);
+    }
+
+    var log = try Log.init(std.testing.allocator, io, tmp.dir, .{ .max_segment_size = 80, .sync_on_append = false });
+    defer log.deinit();
+    try std.testing.expectEqual(@as(u64, 3), log.next_offset);
+    for ([_][]const u8{ "first-rec", "second-re", "crash" }, 0..) |value, i| {
+        const e = (try log.read(std.testing.allocator, i)).?;
+        defer freeEvent(std.testing.allocator, e);
+        try std.testing.expectEqualStrings(value, e.value);
+    }
+    // The torn bytes are kept, aside, where recovery does not read them.
+    try std.testing.expectEqual(@as(usize, 1), try countNamesForTest(tmp.dir, torn_name ++ ".torn-"));
+    var it = tmp.dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (std.mem.startsWith(u8, entry.name, torn_name ++ ".torn-"))
+            try std.testing.expectEqual(torn_size, (try tmp.dir.statFile(io, entry.name, .{})).size);
+    }
+}
+
+test "Log: a store whose only record is torn takes its first append at offset 0" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const name = "00000000000000000000.log";
+    {
+        var log = try Log.init(std.testing.allocator, io, tmp.dir, .{ .sync_on_append = false });
+        defer log.deinit();
+        _ = try log.append("t", null, "only-record");
+    }
+    {
+        const f = try tmp.dir.openFile(io, name, .{ .mode = .read_write });
+        defer f.close(io);
+        try f.setLength(io, (try f.stat(io)).size - 4);
+    }
+    {
+        var log = try Log.init(std.testing.allocator, io, tmp.dir, .{ .sync_on_append = false });
+        defer log.deinit();
+        try std.testing.expectEqual(@as(u64, 0), log.next_offset);
+        try std.testing.expectEqual(@as(u64, 0), try log.append("t", null, "after"));
+    }
+    var log = try Log.init(std.testing.allocator, io, tmp.dir, .{ .sync_on_append = false });
+    defer log.deinit();
+    try std.testing.expectEqual(@as(u64, 1), log.next_offset);
+    const e = (try log.read(std.testing.allocator, 0)).?;
+    defer freeEvent(std.testing.allocator, e);
+    try std.testing.expectEqualStrings("after", e.value);
+    try std.testing.expectEqual(@as(usize, 1), try countNamesForTest(tmp.dir, name ++ ".torn-"));
+}
+
+test "Log: a new segment is never an existing file" {
+    // The guard under the fix above: a segment's name is its base offset, so
+    // a rotation that met an existing file of that name would write behind
+    // another segment's bytes. It is refused instead.
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var log = try Log.init(std.testing.allocator, io, tmp.dir, .{ .sync_on_append = false });
+    defer log.deinit();
+    _ = try log.append("t", null, "v");
+    try std.testing.expectError(error.PathAlreadyExists, log.createSegment(0));
+    try std.testing.expectEqual(@as(usize, 1), log.segments.items.len);
 }
