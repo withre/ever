@@ -1,0 +1,42 @@
+#+title: An Open That Fails Gives Back Everything It Took
+#+state: draft
+#+FILETAGS: :store:core:bug:
+
+* Summary
+=TopicManager.init= opens the log and then rebuilds its topic index; if the rebuild fails, the log — its segments' descriptors and, for an exclusive open, =ever.lock= — is left open and unreachable, so the failed opener keeps every later opener out until it exits. =errdefer= the manager. Doing so exposed three more failures of the same kind on the path, each fixed here: =Log.init= released only the lock when recovery failed, not the segments recovery had opened; the rebuild could leave a map entry whose key borrowed a freed buffer and whose value was undefined, which a cleanup would then free; and recovery treated running out of memory while indexing a segment as a reason to skip the segment — so an open under memory pressure succeeded with an empty store. Alongside, a guard Reverie asked for: =ever.lock='s descriptor is close-on-exec, now asserted by a test.
+
+/Who is asking./ Reverie (reverie-orch), from its ready-bar review, as its asks AP and AN, read at =5047d8e3516b=. The other three were found by the test written for AP. Checked against the same commit.
+
+* Motivation
+
+** What was there
+- =TopicManager.init=: =try Log.init(…)=, then =try manager.rebuildIndex()= with no =errdefer=. =rebuildIndex= can fail with =CorruptRecord=, an I/O error, or out of memory.
+- =Log.init=: =errdefer if (log.lock_file) |lf| lf.close(io)= — the segments =recover= had opened, their position indexes and the list holding them were not released. =recover= also leaked a segment it had opened when appending it to the list failed, and a file name it had copied when appending that failed.
+- =rebuildIndex=: =getOrPut= stores the event's own topic slice as the key, then a copy replaces it. When the copy failed, the entry stayed — key borrowing the event's buffer, freed a line later, value undefined.
+- =recover=: =buildPositionIndex(&seg) catch { seg.deinit(…); continue; }=. Its one error is =OutOfMemory=. Measured: with the fourth allocation failing, =Log.init= succeeded with =next_offset= 0 of 7 and 0 of 2 segments — once memory runs out it runs out for every later segment too. An owner opened that way appends at offset 0, into a name that already holds records.
+
+** Why the lock matters most
+An =flock= is released when its descriptor is closed or its process exits. A failed open that leaks the descriptor holds the store against every later opener — =ever start=, an embedder's restart — for as long as the failed process lives, and reports nothing about it.
+
+* Goals
+- Any failure of =TopicManager.init= or =Log.init= returns with nothing allocated and every descriptor it opened closed, =ever.lock='s included.
+- Running out of memory while indexing a segment fails the open; it is not a reason to skip the segment.
+- =ever.lock='s descriptor, and every segment's, is close-on-exec, and a test says so.
+
+* Non-Goals
+- A segment that cannot be opened or stat'ed is still skipped. That is a property of the file, not of the process, and what recovery should do with it is the decision =store-torn-tail.org= records. Since this change a later rotation into such a segment's name fails (=createSegment= creates exclusively) instead of writing behind it.
+
+* Proposal
+- =TopicManager.init=: =errdefer manager.deinit()= once the manager exists.
+- =Log.init=: =errdefer log.deinit()= once the lock is held; =recover= closes a segment it could not list and frees a name it could not keep, and propagates =buildPositionIndex='s error.
+- =rebuildIndex=: give a new entry its value first, and remove it if owning its key fails.
+
+* Design Details
+
+** Testing
+- A store with topics, events, a marker and a tombstone in several segments; =TopicManager.init= exclusive with each allocation failing in turn. Every failure is =OutOfMemory=; after each, an exclusive =Log.init= succeeds — the lock is free — and =std.testing.allocator= finds nothing left. The sweep must fail at more points than =Log.init= alone has, or it never reached the rebuild.
+- The lock's descriptor and every segment's carry =FD_CLOEXEC=.
+- Mutations, each failing the sweep: without =TopicManager.init='s =errdefer= (Reverie's AP), =StoreLocked= and leaks; with =Log.init= closing only the lock, leaks; with the borrowed key, an abort inside =Allocator.free=; with the segment skipped on out-of-memory, the sweep ends before the rebuild. Without close-on-exec on the lock, its test fails.
+
+* History
+- 2026-11-26: Drafted with the fix, from Reverie's AP and AN; the other three found by AP's test. Implemented in the commit that adds this document; =zig build test= 225/225 at the pinned Zig and at =0.18.0-dev.1005=. State left at =draft= for the owner to move.

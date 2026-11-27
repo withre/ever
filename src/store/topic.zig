@@ -214,6 +214,10 @@ pub const TopicManager = struct {
             .deleted_topics = std.StringHashMap(void).init(allocator),
             .mutex = .init,
         };
+        // A rebuild that fails releases the log, and with it `ever.lock`,
+        // and whatever of the index it built; it left them open and
+        // unreachable. (air/v0.1/store-open-failure.org)
+        errdefer manager.deinit();
 
         // Rebuild topic index from log contents
         try manager.rebuildIndex();
@@ -848,11 +852,18 @@ pub const TopicManager = struct {
             const event = (try self.log.read(self.allocator, offset)) orelse break;
             defer store.freeEvent(self.allocator, event);
 
-            // Ensure topic exists in index
+            // Ensure topic exists in index. Each entry is whole before
+            // anything else can fail: `getOrPut` stores the event's own
+            // topic slice as the key, so if owning a copy fails the entry is
+            // removed rather than left borrowing a buffer freed below, with
+            // an undefined value, for `deinit` to free.
             const gop = try self.topics.getOrPut(self.allocator, event.topic);
             if (!gop.found_existing) {
-                gop.key_ptr.* = try self.allocator.dupe(u8, event.topic);
                 gop.value_ptr.* = .{};
+                gop.key_ptr.* = self.allocator.dupe(u8, event.topic) catch |err| {
+                    _ = self.topics.pop();
+                    return err;
+                };
             }
             try gop.value_ptr.offsets.append(self.allocator, offset);
             if (event.value.len != 0) gop.value_ptr.non_marker_count += 1 else try gop.value_ptr.noteMarker(self.allocator);
@@ -1789,4 +1800,54 @@ test "TopicManager read_only: reads answer, every write is error.ReadOnly" {
     try std.testing.expect(!tm.hasTopic("ro.other"));
     try std.testing.expect(!tm.isTopicDeleted("ro.topic"));
     try std.testing.expectEqual(@as(?u64, 1), tm.topicEventCount("ro.topic"));
+}
+
+test "TopicManager.init: every failure releases the lock and everything else it took" {
+    // A failure at each allocation in turn, over a store with topics, events,
+    // a marker and a tombstone, so the rebuild has work at every point. After
+    // each, the lock must be free -- an exclusive open succeeds -- and
+    // std.testing.allocator reports any allocation left behind.
+    // (air/v0.1/store-open-failure.org)
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    {
+        var tm = try TopicManager.init(std.testing.allocator, io, tmp.dir, .{ .sync_on_append = false, .max_segment_size = 200 });
+        defer tm.deinit();
+        try tm.createTopic("a.one");
+        try tm.createTopic("b.two");
+        for (0..6) |i| _ = try tm.publish(if (i % 2 == 0) "a.one" else "b.two", null, "{\"n\":1}");
+        try tm.deleteTopic("b.two");
+    }
+
+    // How many allocations the log's own open makes, so the sweep below can
+    // show it reached the rebuild that follows.
+    var log_allocations: usize = 0;
+    while (true) : (log_allocations += 1) {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = log_allocations });
+        if (Log.init(failing.allocator(), io, tmp.dir, .{ .sync_on_append = false, .exclusive = true })) |opened| {
+            var log = opened;
+            log.deinit();
+            break;
+        } else |err| try std.testing.expectEqual(error.OutOfMemory, err);
+    }
+
+    var failures: usize = 0;
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index });
+        if (TopicManager.init(failing.allocator(), io, tmp.dir, .{ .sync_on_append = false, .exclusive = true, .max_segment_size = 200 })) |opened| {
+            var tm = opened;
+            tm.deinit();
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            failures += 1;
+            var probe = try Log.init(std.testing.allocator, io, tmp.dir, .{ .sync_on_append = false, .exclusive = true });
+            probe.deinit();
+        }
+    }
+    // The sweep reached the rebuild, where the leak was: it failed at more
+    // points than the log's open has.
+    try std.testing.expect(failures > log_allocations);
 }

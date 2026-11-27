@@ -287,7 +287,11 @@ pub const Log = struct {
         // Exclusion comes first: a refused opener must never have read
         // segment state it cannot trust.
         if (config.exclusive) log.lock_file = try acquireLockFile(io, dir, config.file_permissions);
-        errdefer if (log.lock_file) |lf| lf.close(io);
+        // Everything taken so far is released on failure: the segments
+        // recovery has opened as well as the lock. Closing only the lock
+        // left those descriptors and their indexes behind.
+        // (air/v0.1/store-open-failure.org)
+        errdefer log.deinit();
         try log.recover();
         // Recovery trusts what it reads off disk, so the durability
         // watermark starts past it: the first append must not think it
@@ -700,6 +704,7 @@ pub const Log = struct {
         while (try iter.next(self.io)) |entry| {
             if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".log")) continue;
             const copy = try self.allocator.dupe(u8, entry.name);
+            errdefer self.allocator.free(copy);
             try seg_names.append(self.allocator, copy);
         }
         std.mem.sort([]u8, seg_names.items, {}, struct {
@@ -712,9 +717,21 @@ pub const Log = struct {
             const file = self.dir.openFile(self.io, name, .{ .mode = if (self.config.read_only) .read_only else .read_write }) catch continue;
             const stat = file.stat(self.io) catch { file.close(self.io); continue; };
             var seg = Segment{ .base_offset = base_offset, .file = file, .size = stat.size };
-            last_whole_end = self.buildPositionIndex(&seg) catch { seg.deinit(self.allocator, self.io); continue; };
+            // Its one error is running out of memory, which says nothing
+            // about the segment: skipping it, as this did, opened the store
+            // without its records -- every later segment's too, the memory
+            // being as short for them -- and its next append took offsets
+            // already on disk. The open fails instead.
+            // (air/v0.1/store-open-failure.org)
+            last_whole_end = self.buildPositionIndex(&seg) catch |err| {
+                seg.deinit(self.allocator, self.io);
+                return err;
+            };
             if (seg.eventCount() > 0) self.next_offset = base_offset + seg.eventCount();
-            try self.segments.append(self.allocator, seg);
+            self.segments.append(self.allocator, seg) catch |err| {
+                seg.deinit(self.allocator, self.io);
+                return err;
+            };
         }
 
         // A last segment with bytes past its last whole record ends in a
@@ -1630,4 +1647,25 @@ test "Log: a new segment is never an existing file" {
     _ = try log.append("t", null, "v");
     try std.testing.expectError(error.PathAlreadyExists, log.createSegment(0));
     try std.testing.expectEqual(@as(usize, 1), log.segments.items.len);
+}
+
+// ── The lock's descriptor (air/v0.1/store-open-failure.org) ────────────────
+
+test "Log: ever.lock's descriptor, and every segment's, is close-on-exec" {
+    // An flock belongs to the open file description, so a child that
+    // inherits the descriptor holds the lock. Hooks are fork/exec'd; this is
+    // what keeps a hook that outlives the store from keeping it locked.
+    // Asserted, so that a change to how the lock is opened cannot drop it.
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var log = try Log.init(std.testing.allocator, io, tmp.dir, .{ .sync_on_append = false, .exclusive = true });
+    defer log.deinit();
+    _ = try log.append("t", null, "v");
+    const lock_flags = std.os.linux.fcntl(log.lock_file.?.handle, std.os.linux.F.GETFD, 0);
+    try std.testing.expect(lock_flags & std.os.linux.FD_CLOEXEC != 0);
+    for (log.segments.items) |seg| {
+        const flags = std.os.linux.fcntl(seg.file.handle, std.os.linux.F.GETFD, 0);
+        try std.testing.expect(flags & std.os.linux.FD_CLOEXEC != 0);
+    }
 }
