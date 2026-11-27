@@ -40,3 +40,4 @@ An =flock= is released when its descriptor is closed or its process exits. A fai
 
 * History
 - 2026-11-26: Drafted with the fix, from Reverie's AP and AN; the other three found by AP's test. Implemented in the commit that adds this document; =zig build test= 225/225 at the pinned Zig and at =0.18.0-dev.1005=. State left at =draft= for the owner to move.
+- 2026-11-26: Landed as =33b9b55ea458=, on =4e3befbc4d0f= (Reverie's AO); from a fresh clone, =zig build test= 225/225 at the pinned Zig and at =0.18.0-dev.1005=. Not verified: a rebuild failing for a reason other than memory (=CorruptRecord=, an I/O error) — the cleanup is the same =errdefer= whatever the error, and the sweep drives it through memory alone.
